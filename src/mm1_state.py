@@ -5,6 +5,7 @@ Offsets verified against MM.EXE (MM.RSM) and WhereAreWe.MM1Memory.
 
 import json
 import os
+import re
 import struct
 import sys
 
@@ -1007,11 +1008,11 @@ def classify_mm1_item(it):
         return "방어구"
     if 156 <= iid <= 170:
         return "방패"
-    if 231 <= iid <= 255:
+    if 231 <= iid <= 254:
         return "퀘스트"
-    if 171 <= iid <= 230:
+    if 171 <= iid <= 255:
         name_u = it.get("name_en", "").upper()
-        if any(kw in name_u for kw in _ACC_KEYWORDS):
+        if not set(re.findall(r"[A-Z]+", name_u)).isdisjoint(_ACC_KEYWORDS):  # whole words: CURING is no RING
             return "장신구"
         return "도구/소모"
     return None

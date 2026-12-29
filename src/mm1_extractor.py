@@ -154,7 +154,7 @@ def _single_box_bounds(line):
     return non_empty[0] if len(non_empty) == 1 else None
 
 
-def match_paragraphs(dm, grid, colors, inverted, skip_rows=()):
+def match_paragraphs(dm, grid, colors, inverted, skip_rows=(), bg_colors=None):
     """Reserve the longest known text before individual cells consume its words."""
     directives, used = [], set(skip_rows)
     for start, row in enumerate(grid):
@@ -230,11 +230,206 @@ def match_paragraphs(dm, grid, colors, inverted, skip_rows=()):
             right = max(c + n for _, c, n in spans)
             centered = all(MM1ScreenExtractor._is_centered_span(grid, r, c, n) for r, c, n in spans)
             fg = colors[start][spans[0][1]] if colors and start < len(colors) and colors[start] else "#FFFFFF"
+            bg = bg_colors[start][spans[0][1]] if bg_colors and start < len(bg_colors) and bg_colors[start] else "#000000"
             directives.append(dict(row=start, col=col, span_cols=right-col, rows=end-start+1,
-                                   src=src, text=ko, translated=True, fg=fg, bg="#000000",
+                                   src=src, text=ko, translated=True, fg=fg, bg=bg,
                                    align="center" if centered else "left"))
             used.update(range(start, end + 1))
     return directives, used
+
+
+def _compartment_bounds(line, col, end):
+    """Return (box_l, box_r) of the FRAME_CHAR compartment enclosing [col, end)."""
+    left = line.rfind(FRAME_CHAR, 0, col) + 1
+    right = line.find(FRAME_CHAR, end)
+    if right < 0:
+        right = len(line)
+    return left, right
+
+
+def _is_underline_anchored(grid, row, col, end, box_l, box_r):
+    """True when row+1 has a matching underline ('-', '=', '_', '{', FRAME_CHAR) directly under [col, end)."""
+    if row + 1 >= len(grid) or (end - col) < 3:
+        return False
+    below = grid[row + 1]
+    seg = below[col:end]
+    if not seg or len(set(seg)) != 1 or seg[0] not in f"-=_{FRAME_CHAR}":
+        return False
+    return below[box_l:box_r].strip() == seg
+
+
+_BLOCK_LIST_PREFIX_RE = re.compile(r"^(?:[A-Z0-9]\s*[-).:]|'[A-Z0-9#]')\s+", re.I)
+
+
+def apply_layout_alignment(grid, directives):
+    """
+    Classify single-row directives into 3 general layout modes inside each frame compartment:
+      1. 'block_center_left': vertically grouped same-col indented lines whose overall
+         bounding box is centered inside [box_l, box_r), while individual lines align left.
+      2. 'center': underline-anchored headings, symmetrically centered standalone lines,
+         and full-width lines paired immediately with a centered line (e.g. copyright pair).
+      3. 'left': flush-left prose, multi-column rows, and non-centered indented lists.
+    """
+    if not grid or not directives:
+        return
+
+    num_rows = len(grid)
+    by_row = {}
+    for d in directives:
+        r0 = d.get("row", -1)
+        for rr in range(r0, r0 + d.get("rows", 1)):
+            by_row.setdefault(rr, []).append(d)
+
+    # Collect eligible single-span-per-row directives per (box_l, box_r) compartment.
+    comp_rows = {}
+    row_meta = {}
+    for d in directives:
+        if (
+            d.get("rows", 1) != 1
+            or d.get("fg") == "#111827"
+            or d.get("inv_run")
+            or "dialogue_end" in d
+            or d.get("align") in ("menu_leader", "cell_grid", "screen_center", "right", "leader_fill")
+            or "px_x" in d
+        ):
+            continue
+        r = d["row"]
+        if not (0 <= r < num_rows):
+            continue
+        col = d["col"]
+        end = col + d["span_cols"]
+        line = grid[r]
+        box_l, box_r = _compartment_bounds(line, col, end)
+        if box_r - box_l < 8:
+            continue
+        # Must be the only directive in this compartment on row r, with no other text outside [col, end).
+        others = [
+            o for o in by_row.get(r, ())
+            if o is not d and o.get("col", 0) < box_r and (o.get("col", 0) + o.get("span_cols", 0)) > box_l
+        ]
+        if others:
+            continue
+        outside = line[box_l:col] + line[end:box_r]
+        if any(ch not in (" ", FRAME_CHAR, UNKNOWN_CHAR) for ch in outside):
+            continue
+        # Also reject decorative side graphics only when non-symmetric single-side graphic blocks centering?
+        # Keep eligible; margins are measured against the frame compartment [box_l, box_r).
+        comp_rows.setdefault((box_l, box_r), []).append((r, d))
+        row_meta[(box_l, box_r, r)] = d
+
+    next_block_id = 1
+    for (box_l, box_r), items in comp_rows.items():
+        items.sort(key=lambda it: it[0])
+        assigned_rows = set()
+
+        # Pass 1: group consecutive same-col indented lines (gap <= 2 rows, no divider between)
+        # into either 'block_center_left' (centered bounding box) or left-aligned list.
+        i = 0
+        while i < len(items):
+            r0, d0 = items[i]
+            c0 = d0["col"]
+            e0 = c0 + d0["span_cols"]
+            if c0 < box_l + 3 or _is_underline_anchored(grid, r0, c0, e0, box_l, box_r):
+                i += 1
+                continue
+            grp = [(r0, d0)]
+            j = i + 1
+            while j < len(items):
+                rj, dj = items[j]
+                prev_r = grp[-1][0]
+                if rj - prev_r > 2 or dj["col"] != c0:
+                    break
+                # Intervening row (if gap == 2) must be blank inside this compartment.
+                if rj - prev_r == 2:
+                    mid = grid[prev_r + 1][box_l:box_r]
+                    if FRAME_CHAR in mid or mid.strip():
+                        break
+                ej = dj["col"] + dj["span_cols"]
+                if _is_underline_anchored(grid, rj, dj["col"], ej, box_l, box_r):
+                    break
+                grp.append((rj, dj))
+                j += 1
+
+            if len(grp) >= 2:
+                block_l = c0
+                block_r = max(d["col"] + d["span_cols"] for _, d in grp)
+                block_lm = block_l - box_l
+                block_rm = box_r - block_r
+                any_asym = any(
+                    abs((d["col"] - box_l) - (box_r - (d["col"] + d["span_cols"]))) >= 2
+                    for _, d in grp
+                )
+                is_menu_block = all(_BLOCK_LIST_PREFIX_RE.match(d.get("src", "")) for _, d in grp)
+                # 'Share:  1) Gold' over '2) Gems': the block continues a list that starts beside a label.
+                continues_list = any(
+                    d["col"] == c0 and all(d is not dd for _, dd in grp)
+                    for rr in (grp[0][0] - 1, grp[-1][0] + 1) for d in by_row.get(rr, ())
+                )
+                if (any_asym or is_menu_block) and not continues_list and abs(block_lm - block_rm) <= 3 and block_rm >= 2:
+                    bid = next_block_id
+                    next_block_id += 1
+                    for rr, dd in grp:
+                        dd["align"] = "block_center_left"
+                        dd["block_id"] = bid
+                        dd["box_l"] = box_l
+                        dd["box_r"] = box_r
+                        assigned_rows.add(rr)
+                elif any_asym or is_menu_block:
+                    # Non-centered indented list: keep all lines left-aligned together.
+                    for rr, dd in grp:
+                        dd["align"] = "left"
+                        assigned_rows.add(rr)
+            i = j
+
+        # Pass 2: individually centered lines & underline-anchored headings.
+        centered_rows = set()
+        for r, d in items:
+            if r in assigned_rows:
+                continue
+            col = d["col"]
+            end = col + d["span_cols"]
+            # Never center a list item ('3) Disposition: ...') that shares its left column
+            # with an adjacent list row (even when the adjacent row has 2 columns).
+            if _BLOCK_LIST_PREFIX_RE.match(d.get("src", "")) and any(
+                o.get("col") == col and _BLOCK_LIST_PREFIX_RE.match(o.get("src", ""))
+                for adj_r in (r - 1, r + 1)
+                for o in by_row.get(adj_r, ())
+            ):
+                d["align"] = "left"
+                assigned_rows.add(r)
+                continue
+            lm = col - box_l
+            rm = box_r - end
+            if _is_underline_anchored(grid, r, col, end, box_l, box_r):
+                d["align"] = "center"
+                d["center_col"] = (col + end) * 0.5
+                centered_rows.add(r)
+                assigned_rows.add(r)
+            elif (
+                (abs(lm - rm) <= 1 and (lm >= 2 or (box_l >= 3 and box_r <= len(grid[r]) - 3)))
+                or (lm >= 4 and rm >= 4 and abs(lm - rm) <= 3)
+            ):
+                d["align"] = "center"
+                d["center_col"] = (box_l + box_r) * 0.5
+                centered_rows.add(r)
+                assigned_rows.add(r)
+
+        # Pass 3: full-width line paired immediately with a centered line (e.g. Copyright + All Rights Reserved).
+        for r, d in items:
+            if r in assigned_rows:
+                continue
+            col = d["col"]
+            end = col + d["span_cols"]
+            lm = col - box_l
+            rm = box_r - end
+            if lm <= 1 and rm <= 1 and ((r - 1) in centered_rows or (r + 1) in centered_rows):
+                other_adj = (r - 1) if (r + 1) in centered_rows else (r + 1)
+                adj_d = row_meta.get((box_l, box_r, other_adj))
+                if adj_d is None or adj_d.get("align") == "center":
+                    d["align"] = "center"
+                    d["center_col"] = (box_l + box_r) * 0.5
+                    centered_rows.add(r)
+                    assigned_rows.add(r)
 
 
 class MM1ScreenExtractor:
@@ -886,7 +1081,8 @@ class MM1ScreenExtractor:
         # An underline with the same extent anchors the heading directly above it.
         if row + 1 < len(grid) and span_cols >= 3:
             below = grid[row + 1]
-            if below[col:end] == "-" * span_cols and below[left:right].strip() == "-" * span_cols:
+            u = below[col:end]
+            if u and len(set(u)) == 1 and u[0] in f"-=_{FRAME_CHAR}" and below[left:right].strip() == u:
                 return True
         left_margin = col - left
         right_margin = right - end

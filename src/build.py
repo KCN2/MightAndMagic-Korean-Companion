@@ -20,6 +20,7 @@ DATAS = [
     ("mm1_ko_data.json", "."),
     ("mm1_hashed.json", "."),
     ("mm1_map_icons.json", "."),
+    ("mm1_surface_marks.json", "."),
     ("mm1_map_event_hints.json", "."),
     ("mm2_glyphs.json", "."),
     ("mm2_ko_data.json", "."),

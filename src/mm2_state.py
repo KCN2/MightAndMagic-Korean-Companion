@@ -5,6 +5,7 @@ Offsets verified against MM2.EXE and WhereAreWe.MM2Memory.
 
 import json
 import os
+import re
 import struct
 import sys
 
@@ -76,11 +77,12 @@ OFF_IS_OUTSIDE = -4131         # uint8
 OFF_CURRENT_DAY = -4108        # uint8
 OFF_CURRENT_YEAR = -4088       # uint16
 OFF_CURRENT_ERA = -4086        # uint8
-OFF_PRE_ENCOUNTER = -4082      # uint8
+OFF_PLAY_MODE = -4082          # uint8 (DS:[0x03CE], 2 = combat)
+OFF_FACING_CHAR = -4081        # uint8 ASCII 'N'/'E'/'S'/'W' (DS:[0x03CF])
 OFF_ACTIVE_EFFECTS = -4075
 OFF_CHARACTER_ORDER = -4010    # 8 bytes: active party slot indices
 OFF_NUM_CHARS = -3994          # uint8 (1..8)
-OFF_NUM_MONSTERS = -3768       # uint8 (>0 during combat)
+OFF_NUM_MONSTERS = -3768       # uint8 (also set before combat, and 0 while it is still ending)
 OFF_INDOOR_FACING = 998        # uint8
 OFF_COMBAT_WAITING = 13732     # uint8
 OFF_OUTDOOR_FACING = 17927     # uint8
@@ -100,7 +102,7 @@ MM2_SEXES = ["남성", "여성"]
 
 MM2_SKILLS = [
     "없음", "무기 달인", "운동선수", "지도제작자", "십자군", "외교관", "도박사", "검투사",
-    "영웅", "언어학자", "상인", "산악인", "항해사", "길잡이", "소매치기", "병사",
+    "영웅", "언어학자", "상인", "등산가", "항해사", "길잡이", "소매치기", "병사",
 ]
 
 MM2_OUTDOOR_MAPS = frozenset(range(5, 17)) | frozenset(range(33, 41))
@@ -169,14 +171,14 @@ MM2_MAP_NAMES = [
 ]
 
 
-def decode_mm2_condition(cond_byte, cur_hp=1):
+def decode_mm2_condition(cond_byte):
     if cond_byte == 0:
-        return "정상" if cur_hp > 0 else "사망"
-    if cond_byte & 0x80:
-        return "소멸"
+        return "정상"
+    if cond_byte & 0x80:  # MM2.EXE stores 0x81 dead, 0x82 stone, 0xFF eradicated
+        return {0x82: "석화", 0xFF: "소멸"}.get(cond_byte, "사망")
     flags = []
     if cond_byte & 0x40:
-        flags.append("사망" if cur_hp <= 0 else "기절")
+        flags.append("기절")
     if cond_byte & 0x20:
         flags.append("마비")
     if cond_byte & 0x10:
@@ -238,7 +240,7 @@ def parse_mm2_character(rec):
         "age": rec[33],
         "spell_level": rec[35],
         "food": rec[37],
-        "condition": decode_mm2_condition(rec[38], cur_hp),
+        "condition": decode_mm2_condition(rec[38]),
         "condition_raw": rec[38],
         "equipped": list(rec[40:46]),
         "backpack": list(rec[58:64]),
@@ -270,6 +272,7 @@ def read_mm2_mapdata(mm2_dir):
 
     offs = list(struct.unpack_from("<60H", raw, 0)) + [len(raw)]
     maps = []
+    events = read_mm2_events(mm2_dir)
     for idx in range(60):
         chunk = raw[offs[idx] : offs[idx + 1]]
         if len(chunk) < 5:
@@ -288,6 +291,7 @@ def read_mm2_mapdata(mm2_dir):
             "index": idx,
             "name_ko": name_ko,
             "name_en": name_en,
+            "events": events.get(idx, {}),
             "appearance": block[:256],
             "attributes": block[256:512],
         })
@@ -345,34 +349,27 @@ def read_mm2_items(mm2_dir):
     return items
 
 
-_MM2_ACC_KEYWORDS = (
-    "RING", "AMULET", "BOOTS", "BELT", "CLOAK", "ROBE", "GAUNTLET",
-    "HELM", "CAP", "CROWN", "TIARA", "CHARM", "PENDANT", "SCARAB",
-    "BRACELET", "GLOVE", "MEDALLION", "STONE", "ORB", "HORN",
+# Last id of each kind, from the game's own equip checks (2CMDS.OVL 0xEAE-0xF3D); keys sit after the bows.
+_MM2_ITEM_KINDS = (
+    (65, "한손무기"), (91, "양손무기"), (110, "원거리"), (114, "퀘스트"), (126, "방패"), (159, "방어구"),
 )
+# Worn items, including the two +15 treasures of each class (235-250).
+_MM2_ACCESSORY_IDS = {173, 180, 182, 189, 190, 191, 192, 194, 197, 204, 205, 206, *range(235, 251)}
+# Passes, tickets, keys and things people or places in the game ask for.
+_MM2_QUEST_IDS = {193, *range(208, 215), 218, *range(219, 235), *range(251, 255)}
 
 
 def classify_mm2_item(it):
     """Classify an MM2 item dict into MM1_ITEM_TABS categories, or None for BLANK (#0)."""
     iid = it.get("id", 0)
-    name_u = it.get("name_en", "").upper()
-    if iid == 0 or name_u == "BLANK":
+    if iid == 0:
         return None
-    if 1 <= iid <= 69:
-        return "한손무기"
-    if 70 <= iid <= 85:
-        return "원거리"
-    if 86 <= iid <= 115:
-        return "양손무기"
-    if 116 <= iid <= 135:
-        return "방패" if "SHIELD" in name_u else "방어구"
-    if 136 <= iid <= 169:
-        return "방어구"
-    if 215 <= iid <= 255 or any(k in name_u for k in ("KEY", "PASS", "IDOL", "TICKET", "CARD", "ELEMENTAL", "TALON", "CROWN")):
-        return "퀘스트"
-    if any(kw in name_u for kw in _MM2_ACC_KEYWORDS):
+    for last, kind in _MM2_ITEM_KINDS:
+        if iid <= last:
+            return kind
+    if iid in _MM2_ACCESSORY_IDS:
         return "장신구"
-    return "도구/소모"
+    return "퀘스트" if iid in _MM2_QUEST_IDS else "도구/소모"
 
 
 MM2_EQUIP_STAT_KO = {
@@ -426,14 +423,16 @@ def can_cast_mm2_spell(ch, sp, in_combat=None, is_outdoor=None):
         return False
     if ch is None:
         return True
-    if is_mm2_char_incapacitated(ch) or (ch.get("condition_raw", 0) & 0x02):
+    if is_mm2_char_incapacitated(ch):
+        return False
+    if in_combat and ch.get("condition_raw", 0) & 0x02:  # the game checks silence only in combat
         return False
     if spell_school_for_mm2_class(ch.get("class")) != sp.get("school"):
         return False
     if ch.get("spell_level", 0) < sp.get("level", 1):
         return False
-    known_mask = ch.get("known_spells", 0)
-    if known_mask:
+    known_mask = ch.get("known_spells")
+    if known_mask is not None:
         lv = sp.get("level", 1)
         num = sp.get("number", 1)
         bit = _MM2_SPELL_LEVEL_OFFSETS.get(lv, 0) + (num - 1)
@@ -469,14 +468,161 @@ def surface_map_neighbors_mm2(index):
     out = {}
     for direction, dr, dc in (("N", -1, 0), ("S", 1, 0), ("W", 0, -1), ("E", 0, 1)):
         nr, nc = r + dr, c + dc
-        if 0 <= nr < 4 and 0 <= nc < 5:
-            out[direction] = _MM2_SURFACE_GRID[nr][nc]
+        out[direction] = _MM2_SURFACE_GRID[nr % 4][nc % 5]  # the world wraps around (ATTRIB.DAT bytes 5-8)
     return out
 
 
+# Outdoors the appearance byte is terrain, not walls: its low 5 bits pick the game's own map picture (OUTB.16).
+_MM2_NEEDS = {1: "등산가 2명 필요", 3: "길잡이 2명 필요", 4: "항해사가 없으면 길을 잃을 수 있음"}  # MM2.EXE DS:52B2
+_MM2_TERRAIN = {  # picture: (name, color, drawing, need)
+    0: ("초원", "#25382A", None, None),
+    1: ("산", "#4A3A32", "mountain", 1),
+    2: ("눈 덮인 산", "#4B4F5C", "mountain", 1),
+    3: ("숲", "#23482F", None, None),
+    4: ("울창한 숲", "#16301F", "forest", 3),
+    5: ("불의 원소 지대", "#5A2320", None, 4),
+    6: ("물의 원소 지대", "#1B4660", None, 4),
+    7: ("땅의 원소 지대", "#5C3A22", None, 4),
+    8: ("바람의 원소 지대", "#4A5C80", None, 4),
+    9: ("사막", "#6B5F35", None, 4),
+    10: ("바다", "#1B2F5E", None, None),
+    11: ("늪", "#2F4438", "swamp", 4),
+    12: ("설원", "#66737F", None, 4),
+    13: ("눈길", "#66737F", "EW", None),
+    14: ("화산", "#5E2F22", "mountain", None),
+    15: ("데드 존", "#4C5526", None, None),
+    16: ("길", "#25382A", "EW", None), 17: ("길", "#25382A", "NS", None),
+    18: ("길", "#25382A", "NW", None), 19: ("길", "#25382A", "SW", None),
+    20: ("길", "#25382A", "SE", None), 21: ("길", "#25382A", "NE", None),
+    22: ("길", "#25382A", "SWE", None), 23: ("길", "#25382A", "NSE", None),
+    24: ("길", "#25382A", "NSW", None),
+    25: ("성", "#25382A", None, None), 26: ("마을", "#25382A", None, None),
+    27: ("산길", "#4A3A32", "mountain", None),
+    28: ("오아시스", "#2F6B62", None, 4),
+    29: ("섬", "#2E5F52", None, None),
+}
+
+
+def mm2_terrain(app_byte):
+    """(name, color, drawing, travel note) of an outdoor tile."""
+    pic = app_byte & 0x1F
+    name, color, drawing, need = _MM2_TERRAIN.get(pic, ("", "#1F2937", None, None))
+    return name, color, drawing, "물 위를 걷는 마법 필요" if pic == 10 else _MM2_NEEDS.get(need, "")
+
+
+# Event script commands (2PLAY.OVL 0x2853). Sizes include the opcode; index = opcode (MM2.EXE DS:15E6).
+_MM2_OP_SIZE = (0, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 2, 2, 1, 2, 2, 13, 11, 1, 4, 3, 3, 5, 5, 3, 2, 2, 2, 2, 7, 7, 4,
+                3, 3, 3, 2, 1, 1, 3, 1, 15, 2, 2, 3, 3, 1, 11, 4, 2)
+_MM2_OP_HARM = {0x0C, 0x0E, 0x12, 0x13, 0x31}  # teleport, special event, fight, fight, damage
+_MM2_OP_STOP = {0x0F, 0x14, 0x29}
+# Character byte tested by command 0x15, as an index into "awards" (record bytes 118..129). 0x77 and 0x78 both
+# read byte 118 in the game itself.
+_MM2_AWARD = {0x74: 3, 0x75: 4, 0x76: 5, 0x77: 0, 0x78: 0, 0x79: 2, 0x7A: 6, 0x7B: 7, 0x7C: 8, 0x7D: 9, 0x7E: 10, 0x7F: 11}
+
+
+def _mm2_var_address(var):
+    """DS address of a global tested by command 0x17 (2PLAY.OVL 0x1012), or None."""
+    return 0x3F6 + var if var < 0x18 else {0x23: 0x3D8, 0x32: 0x3EA, 0x33: 0x3F1}.get(var)
+
+
+def read_mm2_events(mm2_dir):
+    """{map: {"x,y": [script, ...]}} from EVENTSI.DAT (towns and dungeons) and EVENTSO.DAT (outdoors)."""
+    out = {}
+    for name in ("EVENTSI.DAT", "EVENTSO.DAT"):
+        path = os.path.join(mm2_dir, name)
+        if not os.path.exists(path):
+            continue
+        with open(path, "rb") as f:
+            raw = f.read()
+        first = next((o for o in struct.unpack_from("<80I", raw) if o), 0)
+        for idx, off in enumerate(struct.unpack_from(f"<{first // 4}I", raw)):
+            if not off or idx >= 60:  # later entries are shared events, not maps
+                continue
+            data = mm2_lzw_decompress(raw[off + 4:], struct.unpack_from("<I", raw, off)[0])
+            pos, cells = 0, []
+            while any(data[pos:pos + 3]):
+                cells.append((data[pos], data[pos + 1]))
+                pos += 3
+            pos += 3
+            scripts = data[pos + 2:pos + struct.unpack_from("<H", data, pos)[0]].split(b"\xff")
+            for cell, number in cells:
+                if number < len(scripts):
+                    out.setdefault(idx, {}).setdefault(f"{cell & 15},{cell >> 4}", []).append(scripts[number])
+    return out
+
+
+def _mm2_harm_reachable(script, state):
+    """Can this script reach a fight, damage or teleport? Tests that state cannot answer go both ways."""
+    todo, done = [(0, None)], set()
+    while todo:
+        pos, flag = todo.pop()
+        if (pos, flag) in done or pos >= len(script):
+            continue
+        done.add((pos, flag))
+        op = script[pos]
+        if not 0 < op < len(_MM2_OP_SIZE):
+            return True  # not a script we understand: never call it inactive
+        if op in _MM2_OP_HARM:
+            return True
+        if op in _MM2_OP_STOP:
+            continue
+        after = pos + _MM2_OP_SIZE[op]
+        args = script[pos + 1:after]
+        if op in (0x10, 0x11):  # skip the next N commands if the last test was true / false
+            skipped = after
+            for _ in range(args[0]):
+                if skipped < len(script):
+                    size = _MM2_OP_SIZE[script[skipped]] if script[skipped] < len(_MM2_OP_SIZE) else 0
+                    if not size:
+                        return True
+                    skipped += size
+            skip_when = op == 0x10
+            if flag is not (not skip_when):
+                todo.append((skipped, flag))
+            if flag is not skip_when:
+                todo.append((after, flag))
+            continue
+        if op == 0x15:
+            _who, field, mask = args
+            known = _who == 0 and field in _MM2_AWARD and state.get("awards")
+            flag = any(a[_MM2_AWARD[field]] & (mask or 0xFF) for a in state["awards"]) if known else None
+        elif op == 0x17:
+            address = _mm2_var_address(args[0])
+            flag = bool(state["ds"][address - 0x380]) if address and state.get("ds") else None
+        elif op == 0x22:
+            flag = args[0] <= state["era"] <= args[1] if "era" in state else None
+        elif op in (0x09, 0x16, 0x1B, 0x1C, 0x23, 0x24, 0x28, 0x2D, 0x30, 0x32):  # other tests: unknown here
+            flag = None
+        todo.append((after, flag))
+    return False
+
+
+def mm2_event_state(snap):
+    """What event scripts test, from a snapshot. Without one, only the usual era (the 10th century) is assumed."""
+    if not snap or not snap.get("ds"):
+        return {"era": 9}
+    return {"era": snap["ds"][0x3CA - 0x380], "ds": snap["ds"], "awards": [ch["awards"] for ch in snap["party"]]}
+
+
+def mm2_event_inactive(scripts, state):
+    """True if a fight or trap tile can do nothing right now, though it could in another state."""
+    return (any(_mm2_harm_reachable(s, {}) for s in scripts)
+            and not any(_mm2_harm_reachable(s, state) for s in scripts))
+
+
+_MM2_FACING_ASCII = {
+    0x4E: 0, 0x6E: 0,  # 'N' / 'n'
+    0x45: 1, 0x65: 1,  # 'E' / 'e'
+    0x53: 2, 0x73: 2,  # 'S' / 's'
+    0x57: 3, 0x77: 3,  # 'W' / 'w'
+}
+
+
 def decode_mm2_facing(raw_byte):
-    """Decode MM2 facing byte (0xC0/0x30/0x0C/0x03 or 0..3) to 0..3, or -1."""
+    """Decode MM2 facing byte (ASCII 'N'/'E'/'S'/'W', 0xC0/0x30/0x0C/0x03, or 0..3) to 0..3, or -1."""
     val = int(raw_byte)
+    if val in _MM2_FACING_ASCII:
+        return _MM2_FACING_ASCII[val]
     d = decode_facing(val)
     if d != -1:
         return d
@@ -485,115 +631,241 @@ def decode_mm2_facing(raw_byte):
     return -1
 
 
+# Class trial each member must pass for the "+" (EVENTSI/O.DAT scripts that set rec[122] & 1).
+_MM2_CLASS_TRIALS = {
+    "기사": "B-3 (5,14)에서 공포의 기사 처치",
+    "성기사": "C-3 금지된 숲 동굴 (8,8)에서 서리 드래곤 처치",
+    "궁수": "B-2 (11,2)에서 윌프리 남작 처치",
+    "성직자": "C-1 (10,15)에서 코락의 영혼을 얻어 C-2 코락의 동굴 (7,7) 관으로 가져가기",
+    "마법사": "B-3 악의 성 (3,10)의 이브머그와 B-4 선의 성 (12,5)의 예코프를 모두 풀어주기",
+    "도적": "다른 직업의 시험에 동행하기",
+    "닌자": "D-4 여명의 동굴 (8,9)에서 던 암살",
+    "야만인": "C-4 (0,15)에서 잔혹한 브루노 처치",
+}
+
+# (item id, name, where to get it)
+_MM2_ORB_PARTS = (
+    (251, "J-26 플럭서", "파인허스트 성 (7,6)"),
+    (252, "M-27 라디콘", "우드헤이븐 성 (2,11)"),
+    (253, "A-1 토딜러", "룩수스 왕궁 (0,6)"),
+    (254, "N-19 캐피터", "힐스톤 성 (3,13)"),
+)
+# (talon id, disc id, element, shrine, disc spot in Castle Xabran)
+_MM2_TALONS = (
+    (219, 231, "물", "(10,10)", "(15,0)"),
+    (220, 232, "공기", "(11,7)", "(15,15)"),
+    (221, 233, "불", "(4,4)", "(6,14)"),
+    (222, 234, "대지", "(8,8)", "(6,2)"),
+)
+
+
+def _mm2_kalohn_needs(party_items):
+    """What the party still has to collect before meeting King Kalohn in the 9th century."""
+    lines = []
+    if 223 not in party_items:
+        parts = [f"{name} — {where}" for iid, name, where in _MM2_ORB_PARTS if iid not in party_items]
+        lines += [f"· {p}" for p in parts]
+        lines.append("· 원소의 보주 — D-4 여명의 동굴 (10,15)" + (", 위 부품 필요" if parts else ", 부품 준비됨"))
+    for talon, disc, element, shrine, disc_at in _MM2_TALONS:
+        if talon in party_items:
+            continue
+        if disc not in party_items:
+            lines.append(f"· {element}의 원반 — 자브란 성 {disc_at}, 9세기 C-2 (14,8)로 입장")
+        lines.append(f"· {element}의 발톱 — {element}의 차원 {shrine}, {element}의 원반 필요")
+    return lines
+
+
+def _mm2_quest(name, done, done_detail, started, active_detail, can_start, start_detail):
+    if done:
+        return {"name": name, "status": "done", "badge": "완료", "detail": done_detail}
+    if started:
+        return {"name": name, "status": "active", "badge": "진행", "detail": active_detail}
+    if can_start:
+        return {"name": name, "status": "ready", "badge": "시작 가능", "detail": f"시작: {start_detail}"}
+    return {"name": name, "status": "idle", "badge": "미시작", "detail": f"시작: {start_detail}"}
+
+
+def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items):
+    """The main story in play order; every open step says what starts it."""
+    plus = bool(guilds & 0x80)
+    crowns = 3 if q2 & 0x2010 else bin(arena & 0x0E).count("1")
+    met_queen, saved_king = bool(q2 & 0x10), bool(q2 & 0x02)
+    trial = _MM2_CLASS_TRIALS.get(member.get("class"), "직업별 시험 완수")
+
+    needs = _mm2_kalohn_needs(party_items)
+    battle = "타임머신 8번(9세기)으로 가서 C-4 (14,5)에서 원소의 보주와 네 발톱을 칼론 왕에게 주기"
+    return [
+        _mm2_quest("1. 직업 시험 · 이름 뒤 '+'",
+                   plus, "'+' 획득",
+                   advancement, "D-2 파뷰 산 (7,0)의 배심원에게 보고" if advancement & 1 else trial,
+                   True, f"의뢰를 받을 필요 없이 바로 도전 — {trial}\n"
+                         "해당 직업끼리만 가야 하며 도적은 동행 가능. 끝나면 D-2 파뷰 산 (7,0)에 보고"),
+        _mm2_quest("2. 검은 삼관왕",
+                   crowns == 3, "투기장 · 몬스터 볼 · 콜로세움 승리",
+                   crowns, f"검정 티켓 경기 승리 ({crowns}/3) — 투기장 · 몬스터 볼 · 콜로세움",
+                   True, "마을 대장간에서 검정 티켓을 사서 투기장 · 몬스터 볼 · 콜로세움에서 1승씩"),
+        _mm2_quest("3. 라만다 여왕 알현",
+                   met_queen, "선택받은 자로 임명됨",
+                   False, "",
+                   plus and crowns == 3,
+                   "D-2 룩수스 왕궁 (7,13) 왕좌로 가기\n"
+                   "조건: 고용병을 포함한 파티 전원이 '+'와 검은 삼관왕 보유\n"
+                   "왕궁 입구는 D-2 (14,14), 성 열쇠가 없으면 경비병과 전투"),
+        _mm2_quest("4. 피바디 경의 하인 셔먼",
+                   q2 & 0x0200, "파인허스트 성 (2,5)의 타임머신 사용 가능",
+                   q2 & 0x0100, "B-4 (10,1)에서 아마존을 물리친 뒤, 여관에서 셔먼을 고용해 피바디 경에게 데려가기",
+                   True, "A-2 파인허스트 성 (4,3)의 피바디 경에게 말 걸기\n"
+                         "조건: 파티에 십자군 기술 보유자. 성 입구는 A-2 (1,1)"),
+        _mm2_quest("5. 칼론 왕과 메가 드래곤",
+                   saved_king, "9세기의 칼론 왕을 구함",
+                   met_queen, "\n".join([battle] + (["남은 준비물:"] + needs if needs else ["준비물을 모두 갖춤"])),
+                   False, "라만다 여왕을 알현하면 시작 (3번), 이동에는 타임머신 필요 (4번)"),
+        _mm2_quest("6. 사각 호수의 비밀",
+                   q2 & 0x08, "크론을 구함",
+                   q2 & 0x20, "C-2 (10,7)의 사각 호수 동굴로 들어가 (0,15)에서 셸템 처치\n"
+                              "암호 WAFE 입력 후 암호문 풀기",
+                   saved_king, "칼론 왕을 구한 뒤 10세기 룩수스 왕궁 (7,13) 왕좌로 돌아가기"),
+    ]
+
+
+# (item id, name, where to get it)
+_MM2_SWORDS = (
+    (226, "용맹의 검", "A-2 (11,2)의 산사나이들"),
+    (227, "명예의 검", "D-4 (14,11)의 수호자"),
+    (228, "고결의 검", "D-1 (0,8)의 사제"),
+)
+_MM2_ENVOYS = (  # rec[124] bit, name, where it waits
+    (0x80, "날개 달린 사절", "D-1 (10,12)"),
+    (0x40, "기어다니는 사절", "E-2 (11,6)"),
+    (0x20, "미끄러지는 사절", "E-3 (5,6)"),
+)
+_MM2_GUILDS = (  # rec[121] bit
+    (0x02, "미들게이트 (1,12) 20골드"),
+    (0x04, "아틀란티움 (11,7) 50,000골드"),
+    (0x08, "툰다라 (9,7) 2,000골드"),
+    (0x10, "불카니아 (3,7) 10,000골드"),
+    (0x20, "샌드소바 (0,12) 200골드"),
+)
+_MM2_CRUSADER = "조건: 파티에 십자군 기술 보유자 — 툰다라 (2,14)에서 250골드"
+
+
+def _mm2_royal_quests(awards, party_items, item_names_ko):
+    """Quests handed out inside the castles; bits read from 2CAVES.OVL and the event scripts."""
+    errand, lord, visit, story = awards[2], awards[6], awards[7], awards[11]
+    slayer = lord & 0x01  # which lord gave the running quest
+    big = lord & 0x04
+    swords = [f"· {n} — {w}" for i, n, w in _MM2_SWORDS if i not in party_items]
+    envoys = [f"· {n} — {w}" for bit, n, w in _MM2_ENVOYS if not lord & bit]
+    hoardall_at, slayer_at = "우드헤이븐 성 (9,11)의 호달 경", "힐스톤 성 (5,2)의 슬레이어 경"
+    if slayer:
+        errand_now = f"{slayer_at}에게 보고" if lord & 0x02 else "지정한 몬스터를 처치한 뒤 " + slayer_at + "에게 보고"
+    else:
+        errand_now = f"{(item_names_ko or {}).get(errand, f'아이템 #{errand}')} — {hoardall_at}에게 가져가기"
+    free = not (big or errand)
+    busy = "" if free else "\n지금 받은 영주 의뢰를 끝내야 함"
+    return [
+        _mm2_quest("호달 경 · 세 자루의 검", lord & 0x08, "경험치 100,000 획득",
+                   big and not slayer, "\n".join(["남은 검:"] + swords) if swords else f"{hoardall_at}에게 보고",
+                   free, f"C-1 {hoardall_at}에게서 D번 의뢰 선택\n{_MM2_CRUSADER}\n"
+                         f"성 입구는 C-1 (3,14){busy}"),
+        _mm2_quest("슬레이어 경 · 세 괴수", lord & 0x10, "경험치 1,000,000 획득",
+                   big and slayer, "\n".join(["남은 괴수:"] + envoys) if envoys else f"{slayer_at}에게 보고",
+                   free, f"D-4 {slayer_at}에게서 D번 의뢰 선택\n{_MM2_CRUSADER}\n"
+                         f"성 입구는 D-4 (13,1){busy}"),
+        _mm2_quest("영주의 심부름 (반복 가능)", False, "", errand, errand_now,
+                   free, f"호달 경은 아이템, 슬레이어 경은 몬스터 처치 — A~C번 의뢰 선택\n{_MM2_CRUSADER}{busy}"),
+        _mm2_quest("머레이 · 던 처치", story & 0x80, "100,000골드 획득",
+                   story & 0x40, "B-4 머레이의 동굴 (1,8)로 돌아가 보고" if visit & 0x20
+                   else "D-4 여명의 동굴 (8,9)에서 던 처치",
+                   True, "B-4 (2,2) 머레이의 동굴 (1,8)의 머레이에게 말 걸기\n"
+                         "조건: 영웅 기술 보유자, 첫 번째 캐릭터의 힘 40 이상, 고용병 없음"),
+    ]
+
+
+def _mm2_side_quests(awards, party_items):
+    guilds, town, visit = awards[3], awards[5], awards[7]
+    arena, druid = (awards[8], awards[9]), awards[10]
+    meal_cnt = bin((awards[0] | (awards[1] << 8)) & 0x7FFF).count("1")
+    missing_guilds = [f"· {where}" for bit, where in _MM2_GUILDS if not guilds & bit]
+    crowns = [
+        (bin(arena[i] & mask).count("1"), color, ticket, prize)
+        for i, mask, color, ticket, prize in (
+            (0, 0x07, "초록", "초록 열쇠 미들게이트 (1,8)", "우드헤이븐 성 (10,6)"),
+            (0, 0x38, "노랑", "노랑 열쇠 샌드소바 (6,2)", "파인허스트 성 (13,3)"),
+            (1, 0x61, "빨강", "빨강 열쇠 불카니아 (0,8)", "힐스톤 성 (11,4)"),
+        )
+    ]
+    haart_needs = []
+    if not town & 0x80:
+        haart_needs.append("· 페이저 — 타임머신 6번(7세기) A-1 (11,3)의 스파즈 트윗")
+    if 225 not in party_items:
+        haart_needs.append("· +7 요대 — 타임머신 7번(8세기) E-2 (5,4)의 롱 원")
+    return [
+        _mm2_quest("노르돈 · 황금 성배", town & 0x02, "경험치 2,000 · 매의 눈 주문 획득",
+                   town & 0x01, "미들게이트 (10,2)의 노르돈에게 보고" if 224 in party_items
+                   else "미들게이트 지하 동굴 (0,7)에서 황금 성배 찾기",
+                   True, "미들게이트 (10,2)의 노르돈에게 말 걸기"),
+        _mm2_quest("노르돈나 · 납치된 두 아들", town & 0x10, "드로그와 하이론 경 고용 가능",
+                   town & 0x0C, "미들게이트 (1,2)의 노르돈나에게 보고" if town & 0x08
+                   else "미들게이트 지하 동굴 (0,15)에서 드로그와 하이론 경 구출",
+                   town & 0x02, "노르돈의 의뢰를 마친 뒤 미들게이트 (1,2)의 노르돈나에게 말 걸기"),
+        _mm2_quest("성 열쇠", 213 in party_items, "성 열쇠 보유 — 네 성과 자브란 성 입장 가능",
+                   212 in party_items, "철 파딩 동전을 가지고 미들게이트 (15,15) 펠데카브 분수에 동전 던지기",
+                   True, "다섯 마을의 사원에 모두 기부해 철 파딩 동전 받기"),
+        # Both rewards clear their own flags, so the game keeps no record of completion.
+        _mm2_quest("장로 드루이드 · 호르바스 (반복 가능)", False, "",
+                   druid & 0x08, "드루이드의 동굴 (15,14)의 장로 드루이드에게 보고" if druid & 0x04
+                   else "드루이드의 동굴 (1,5)에서 호르바스 처치",
+                   True, "C-3 드루이드의 동굴 (15,14)의 장로 드루이드에게 말 걸기\n"
+                         "동굴 입구는 C-3 (1,6). 보상은 신의 개입 주문(C9-1)"),
+        _mm2_quest("하트 경 · 가문의 유품 (반복 가능)", False, "",
+                   druid & 0x10, "\n".join(["남은 유품:"] + haart_needs) if haart_needs
+                   else "B-1 (5,5)의 하트 경에게 보고",
+                   True, "B-1 (5,5)의 하트 경에게 말 걸기\n"
+                         "유품을 찾으려면 타임머신 필요. 보상은 경험치 250,000 · 50,000골드 · 보석 500개"),
+        _mm2_quest("마법사 길드 가입", not missing_guilds, "다섯 마을 모두 가입 (5/5)",
+                   len(missing_guilds) < 5, "\n".join([f"가입 {5 - len(missing_guilds)}/5, 남은 곳:"] + missing_guilds),
+                   True, "\n".join(["마을마다 가입비를 내고 가입"] + missing_guilds)),
+        _mm2_quest("투기장 삼관왕 · 초록 / 노랑 / 빨강 (반복 가능)", False, "",
+                   any(n for n, *_ in crowns),
+                   "\n".join(f"· {color} {n}/3" + (f" — {prize} 주교에게 보상 받기, {key}" if n == 3 else "")
+                             for n, color, key, prize in crowns),
+                   True, "마을 대장간에서 같은 색 티켓을 사서 투기장 · 몬스터 볼 · 콜로세움에서 1승씩\n"
+                         "세 곳을 모두 이기면 성에 갇힌 같은 색 주교를 열쇠로 풀어 보상 받기"),
+        _mm2_quest("미식가 · 주점 별미 15종 (반복 가능)", False, "",
+                   meal_cnt, "A-3 (7,7)의 미식가에게 보고" if meal_cnt >= 15 else f"특선 요리 {meal_cnt}/15",
+                   True, "다섯 마을 주점에서 특선 요리를 종류별로 모두 먹고 A-3 (7,7)의 미식가 방문\n"
+                         "캐릭터마다 따로 기록. 보상은 경험치 100,000"),
+        _mm2_quest("머레이 휴양섬 유람선 (반복 가능)", False, "",
+                   visit & 0x1C, "B-4 (2,3) 온천에서 목욕하면 5년 젊어짐" if visit & 0x10
+                   else "유람선에 탑승 중" if visit & 0x08 else "C-3 (7,9)에서 유람선 탑승",
+                   True, "미들게이트 (14,8)의 여행사 조앤에게서 5,000골드에 승선권 구입"),
+        _mm2_quest("서커스 우승 준비", visit & 0x02, "140~170일에 B-2 (14,4) 서커스에서 능력치 획득 가능",
+                   visit & 0x01, "E-3 (10,12) 연못에서 목욕하기",
+                   True, "D-3 (7,13)의 미친 노인에게 큐피 인형 주기\n"
+                         "큐피 인형은 우드헤이븐 성 물건 더미나 140~170일 B-2 (14,4) 서커스에서 획득"),
+    ]
+
+
 def build_mm2_quest_sections(member, snap=None, party_items=frozenset(), show_all=False, item_names_ko=None):
     """Build Option A 4-category structured quest log for an MM2 character."""
     awards = member.get("awards") or bytes(12)
-    b0 = awards[0] if len(awards) > 0 else 0
-    b1 = awards[1] if len(awards) > 1 else 0
-    b2 = awards[2] if len(awards) > 2 else 0
     guilds = awards[3] if len(awards) > 3 else 0
     advancement = awards[4] if len(awards) > 4 else 0
-    q1 = ((awards[5] << 16) | (awards[6] << 8) | awards[7]) if len(awards) >= 8 else 0
     arena = ((awards[8] << 8) | awards[9]) if len(awards) >= 10 else 0
     q2 = ((awards[10] << 8) | awards[11]) if len(awards) >= 12 else 0
 
-    def _entry(name, done, active, done_detail, active_detail, idle_detail):
-        if done:
-            return {"name": name, "status": "done", "badge": "완료", "detail": done_detail}
-        if active:
-            return {"name": name, "status": "active", "badge": "진행", "detail": active_detail}
-        return {"name": name, "status": "idle", "badge": "미시작", "detail": idle_detail}
-
     # 1. 메인 퀘스트
-    main_items = [
-        _entry(
-            "코락 · 크론의 위기",
-            bool(b2 & 0x80),
-            bool(q2 & 0x000A),
-            "크론과 4대 원소 차원 봉인 완료",
-            "칼론 왕 구출 및 크론의 위기 해결 진행 중",
-            "크론과 4대 원소 차원의 봉인 해제 및 셸템 저지",
-        ),
-        _entry(
-            "칼론 왕의 시련",
-            bool(q2 & 0x0008),
-            bool(q2 & 0x0002),
-            "칼론 왕의 의뢰 완료",
-            "칼론 왕을 도운 상태 — 의뢰 마무리 필요",
-            "원소 차원의 칼론 왕 관련 임무",
-        ),
-    ]
+    main_items = _mm2_main_quests(member, advancement, guilds, arena, q2, party_items)
     sections = [{"key": "main", "title": "★ 메인 퀘스트", "summary": "", "items": main_items}]
 
-    # 2. 왕실 · 직업 승급
-    slayer_beasts = sum(1 for m in (0x002000, 0x004000, 0x008000) if q1 & m)
-    royal_items = []
-    specs_royal = [
-        ("라만다 여왕의 의뢰", bool(q2 & 0x0020), bool(q2 & 0x0011),
-         "라만다 여왕의 임무 완수", "여왕의 의뢰 진행 중", "아틀란티움 성 라만다 여왕"),
-        ("호드올 경의 의뢰", bool(q1 & 0x000800), bool(q1 & 0x000400),
-         "호드올 경의 임무 완수", "호드올 경의 수집 임무 진행 중", "기사도의 세 검 수집"),
-        ("슬레이어 경의 의뢰", bool(q1 & 0x001000), bool((q1 & 0x000300) or slayer_beasts),
-         "슬레이어 경의 임무 완수", f"왕실 괴수 처치 ({slayer_beasts}/3)", "북쪽의 세 왕실 괴수 처치"),
-        ("피바디 경의 의뢰", bool(q2 & 0x0200), bool(q2 & 0x0100),
-         "피바디 경의 임무 완수", "피바디 경의 의뢰 진행 중", "타임머신 관련 의뢰"),
-        ("머레이의 의뢰", bool(q2 & 0x0080), bool(q2 & 0x0040),
-         "머레이의 임무 완수", "머레이의 의뢰 진행 중", "머레이의 동굴/나룻배"),
-        ("직업 승급 의뢰", bool(guilds & 0x80) or bool(advancement & 0x01), bool(advancement),
-         "직업 승급 조건 달성", f"승급 플래그: 0x{advancement:02X}", "각 직업별 상급 전직 퀘스트"),
+    # 2. 왕실 의뢰, 3. 사이드
+    sections += [
+        {"key": "lord", "title": "⚔ 왕실 의뢰", "summary": "",
+         "items": _mm2_royal_quests(awards, party_items, item_names_ko)},
+        {"key": "side", "title": "◆ 사이드 · 투기장 · 길드", "summary": "",
+         "items": _mm2_side_quests(awards, party_items)},
     ]
-    for args in specs_royal:
-        ent = _entry(*args)
-        if show_all or ent["status"] != "idle":
-            royal_items.append(ent)
-    if royal_items:
-        sections.append({"key": "lord", "title": "⚔ 왕실 · 직업 승급", "summary": "", "items": royal_items})
-
-    # 3. 사이드 · 투기장 · 길드
-    side_items = []
-    guild_cnt = bin(guilds & 0x3E).count("1")
-    arena_cnt = (
-        int(bool(arena & 0x0700))
-        + int(bool(arena & 0x3800))
-        + int(bool(arena & 0x0061))
-        + int(bool(arena & 0x000E))
-    )
-    meal_cnt = bin((b0 | (b1 << 8)) & 0x7FFF).count("1")
-    specs_side = [
-        ("노르돈의 의뢰", bool(q1 & 0x020000), bool(q1 & 0x010000),
-         "노르돈의 의뢰 완료", "노르돈의 의뢰 진행 중", "미들게이트 노르돈"),
-        ("노르도나 · 드로그 & 하이론 경", bool(q1 & 0x100000), bool(q1 & 0x0C0000),
-         "노르도나의 의뢰 완료", "드로그/하이론 경 구출 진행 중", "노르도나의 구출 의뢰"),
-        ("스파즈 트윗 · 돈 · 호르바스 · 흑주교",
-         bool((q1 & 0x800000) and (q1 & 0x000020) and (q2 & 0x0400) and (q2 & 0x2000)),
-         bool((q1 & 0x800020) or (q2 & 0x2400)),
-         "주요 현상수배/구출 목표 모두 완료",
-         "일부 목표 달성 (" + ", ".join(
-             lbl for flag, lbl in (
-                 (q1 & 0x800000, "스파즈 트윗"),
-                 (q1 & 0x000020, "돈"),
-                 (q2 & 0x0400, "호르바스"),
-                 (q2 & 0x2000, "흑주교"),
-             ) if flag
-         ) + ")",
-         "주요 NPC 전투·구출 목표"),
-        ("장로 드루이드 · 하트 경", False, bool(q2 & 0x1800),
-         "완료", "의뢰 수락 (" + ", ".join(
-             lbl for flag, lbl in ((q2 & 0x0800, "장로 드루이드"), (q2 & 0x1000, "하트 경")) if flag
-         ) + ")", "드루이드/하트 경 의뢰"),
-        ("마법사 길드 가입", guild_cnt == 5, guild_cnt > 0,
-         "5개 마을 길드 모두 가입 (5/5)", f"길드 가입 ({guild_cnt}/5)", "5대 마을 마법사 길드"),
-        ("투기장 제패", arena_cnt == 4, arena_cnt > 0,
-         "녹·황·적·흑 4개 투기장 제패 (4/4)", f"투기장 제패 ({arena_cnt}/4)", "4개 등급 투기장·콜로세움"),
-        ("주점 별미 정복", meal_cnt >= 15, meal_cnt > 0,
-         "주점 특선 요리 15종 모두 시식 (15/15)", f"특선 요리 시식 ({meal_cnt}/15)", "각 마을 주점 특선 요리"),
-    ]
-    for args in specs_side:
-        ent = _entry(*args)
-        if show_all or ent["status"] != "idle":
-            side_items.append(ent)
-    if side_items:
-        sections.append({"key": "side", "title": "◆ 사이드 · 투기장 · 길드", "summary": "", "items": side_items})
 
     # 4. 수집품
     quest_ids = sorted(i for i in party_items if i >= 215)
@@ -639,10 +911,9 @@ class MM2State:
             return None
 
         low = self.hook.read_bytes(self.anchor - 4160, 480)
-        mid = self.hook.read_bytes(self.anchor + 992, 16)
         map_blk = self.hook.read_bytes(self.anchor + OFF_OUTDOOR_FACING, 560)
-        party_blk = self.hook.read_bytes(self.anchor + OFF_FIRST_CHAR_INTERNAL, 8 * 130)
-        if not low or not map_blk or not party_blk or len(low) < 420:
+        roster_blk = self.hook.read_bytes(self.anchor + OFF_PARTY_INFO, 48 * 130)
+        if not low or not map_blk or len(low) < 420:
             return None
 
         raw_map_idx = low[4160 + OFF_MAP_INDEX]
@@ -651,33 +922,51 @@ class MM2State:
         loc_y = low[4160 + OFF_LOCATION + 1]
         is_outside_byte = low[4160 + OFF_IS_OUTSIDE]
         num_chars = min(low[4160 + OFF_NUM_CHARS], 8)
-        num_monsters = low[4160 + OFF_NUM_MONSTERS]
 
         is_outdoor = (map_idx in MM2_OUTDOOR_MAPS) if map_idx >= 0 else bool(is_outside_byte)
-        if is_outdoor:
+        facing = decode_mm2_facing(low[4160 + OFF_FACING_CHAR])
+        if facing == -1:
             facing = decode_mm2_facing(map_blk[0])
-        elif mid and len(mid) >= 7:
-            facing = decode_mm2_facing(mid[OFF_INDOOR_FACING - 992])
-        else:
-            facing = -1
+
+        def _valid_char(ch):
+            return (
+                ch is not None
+                and bool(ch["name"])
+                and all(32 <= ord(c) < 127 for c in ch["name"])
+                and 1 <= ch["level"] <= 255
+                and ch["max_hp"] > 0
+            )
 
         party = []
-        for i in range(num_chars):
-            rec = party_blk[i * 130 : (i + 1) * 130]
-            ch = parse_mm2_character(rec)
-            if ch:
-                party.append(ch)
+        if num_chars > 0 and roster_blk and len(roster_blk) >= 130:
+            order_u16 = struct.unpack_from("<8H", low, 4160 + OFF_CHARACTER_ORDER)
+            for i in range(num_chars):
+                ridx = order_u16[i]
+                if 0 <= ridx < 48 and (ridx + 1) * 130 <= len(roster_blk):
+                    rec = roster_blk[ridx * 130 : (ridx + 1) * 130]
+                    ch = parse_mm2_character(rec)
+                    if _valid_char(ch):
+                        party.append(ch)
+        if not party and num_chars > 0:
+            party_blk = self.hook.read_bytes(self.anchor + OFF_FIRST_CHAR_INTERNAL, 8 * 130)
+            if party_blk:
+                for i in range(num_chars):
+                    rec = party_blk[i * 130 : (i + 1) * 130]
+                    ch = parse_mm2_character(rec)
+                    if _valid_char(ch):
+                        party.append(ch)
 
         return {
             "scr_seg": 0xA000,
             "scrb_seg": 0,
             "map_index": map_idx,
             "raw_map_index": raw_map_idx,
+            "ds": low,  # DS:0380..055F, game globals tested by event scripts
             "x": loc_x,
             "y": loc_y,
             "facing": facing,
             "num_chars": num_chars,
-            "in_combat": num_monsters > 0,
+            "in_combat": low[4160 + OFF_PLAY_MODE] == 2,
             "is_outdoor": is_outdoor,
             "party": party,
             "live_appearance": map_blk[OFF_MAP_APPEARANCE - OFF_OUTDOOR_FACING : OFF_MAP_APPEARANCE - OFF_OUTDOOR_FACING + 256],

@@ -2,6 +2,7 @@
 mm2_extractor.py - VGA Mode 13h (MCGA 320x200x8bpp) & EGA Mode 0Dh 40x25 Screen Extractor for MM2.
 """
 
+import itertools
 import json
 import os
 import re
@@ -17,17 +18,18 @@ from mm1_extractor import (
     EGA_RGB,
     FRAME_CHAR,
     INCAP_FG,
-    MM1ScreenExtractor, match_paragraphs,
+    MM1ScreenExtractor, apply_layout_alignment, match_paragraphs,
     UNKNOWN_CHAR,
     _ALPHA_NAME_RE,
-    _FORMATION_TOKEN_RE,
     _HOTKEY_PREFIX_RE,
     _MENU_LEADER_RE,
     _PROMPT_YN_RE,
     _SINGLE_KEY_PREFIX_RE,
     _SPLIT_SLOT_ITEM_PRICE_RE,
     _SPLIT_TWO_HOTKEYS_RE,
+    _compartment_bounds,
     _is_frame_glyph,
+    _is_underline_anchored,
     _should_render_untranslated,
     _single_box_bounds,
 )
@@ -39,12 +41,90 @@ _MM2_SLOT_NAME_RE = re.compile(r"^([*+-]?)([1-8])\)\s*(.+)$")
 _MM2_NUM_NAME_RE = re.compile(r"^([*+-]?)([1-8])\s+(.+)$")
 _MM2_ALPHA_NAME_RE = re.compile(r"^@?([A-F])\)\s*(.+)$")
 _MM2_PROMPT_YN_RE = re.compile(r"^(.+?)\s*\(Y/N\)\??$", re.I)
-_MM2_SLOT_ITEM_PRICE_RE = re.compile(r"^([A-F1-8]\)(?:-|\s*)(.+?))(\s+)(\d{1,5}|-{2,4})$", re.I)
+_MM2_SLOT_ITEM_PRICE_RE = re.compile(r"^([A-F1-8]\)(?:-|\s*)(.+?))(\s+)(\d{1,5}K?|-{2,4})$", re.I)
+_MM2_SPLIT_COND_RE = re.compile(r"^(.+?)(\s+)(COND\s*=\s*.+)$", re.I)
+_MM2_SPLIT_ROSTER_CLS_RE = re.compile(
+    r"^([A-X]-\s+.+?)(\s+)([KPACSRNB]/\d{1,3}|Kni|Pal|Arc|Cle|Sor|Rob|Nin|Bar)$"
+)
+_MM2_SPLIT_PARTY_HP_RE = re.compile(
+    r"^([*+-]?[1-8]\)\s+.+?)(\s+)(/\d{1,4}|Good|Hurt|Siln|Weak|Afrd|Aslp|Held|Mdls|Enca|Pois|Dise|Para|Curs|Dead|Ston|Erad|Uncn|Uncon)$",
+    re.I,
+)
+_MM2_SPLIT_PROTECT_VAL_RE = re.compile(
+    r"^(Magic|Forces|Light)(\s+)(\d{1,3}%|\(?\s*\d{1,3}\s*\))$",
+    re.I,
+)
+_MM2_ARROW_LABEL_RE = re.compile(
+    r"^[↑↓←→$<>]\s+(Forward|Move Back|Turn Left|Turn Rght)$",
+    re.I,
+)
+_MM2_BOX_KV_RE = re.compile(
+    r"^(Day|Year|Face|Gold|Gems|Food|Cost|HP|SP|AC|SL|Lvl|Age|Exp)=\s*\S+$",
+    re.I,
+)
+_MM2_SPLIT_CREATE_STAT_RE = re.compile(
+    r"^([A-G]\s*-\s*(?:Might|Intellect|Personality|Endurance|Speed|Accuracy|Luck)\.+?=)(\s+)(\d{1,3})$",
+    re.I,
+)
+_MM2_SPLIT_RES_NUM_RE = re.compile(
+    r"^((?:Magic|Energy|Fire|Sleep|Electricity|Poison|Cold|Acid)\s*-+)(\s+)(\d{1,3}%?)$",
+    re.I,
+)
+_MM2_SPLIT_CTRL_SLASH_RE = re.compile(
+    r"^([12]\)\s*(?:Sounds|Walk Beep)\s*/)(\s+)(ON|OFF)$",
+    re.I,
+)
+_MM2_SPLIT_NUM_DASH_CLS_RE = re.compile(
+    r"^([1-8])(\s+)(-\s+(?:Knight|Paladin|Archer|Cleric|Sorcerer|Robber|Ninja|Barbarian))$",
+    re.I,
+)
+_MM2_SPLIT_OPTIONS_HOTKEY_RE = re.compile(
+    r"^(Options for:)(\s+)([A-Z]-[A-Za-z]+.*)$",
+    re.I,
+)
+_MM2_FIELD_RE = re.compile(r"[A-Z][A-Za-z]{1,3}=\d+")
+_MM2_SPLIT_SPELLBOOK_LVL_RE = re.compile(
+    r"^(Lvl)(\s+)(1\s+2\s+3(?:\s+\d)+)$",
+    re.I,
+)
+_MM2_QUICKREF_TOP_HP_RE = re.compile(r"^(\s*[1-8]\)\s+.+?)(\s+)(\d{1,5})\s*$")
+_MM2_LEADER_CREATE_RE = re.compile(
+    r"^([A-G])\s*-\s*(Might|Intellect|Personality|Endurance|Speed|Accuracy|Luck)\.+=$",
+    re.I,
+)
+_MM2_LEADER_RES_RE = re.compile(
+    r"^(Magic|Energy|Fire|Sleep|Electricity|Poison|Cold|Acid)\s*-+$",
+    re.I,
+)
+_MM2_LEADER_CTRL_RE = re.compile(
+    r"^([12])\)\s*(Sounds|Walk Beep)\s*/$",
+    re.I,
+)
+_MM2_PROF_EQ_COL_RE = re.compile(r"^(Class|Race|Align|Sex)=\s*(.*)$", re.I)
+_MM2_DASH_WORD_RE = re.compile(r"^-\s+([A-Za-z][A-Za-z -]*)$")
+_MM2_NUM_DASH_WORD_RE = re.compile(r"^([1-8])\s*-\s*([A-Za-z][A-Za-z -]*)$")
+_MM2_STAR_WRAP_RE = re.compile(r"^(\*{1,3})\s*(.+?)\s*(\*{1,3})$")
 _MM2_SINGLE_KEY_PREFIX_RE = re.compile(r"^([A-Z#])\s+([A-Za-z][A-Za-z\s]{2,})$")
+
+_MM2_CREATE_STAT_KO = {
+    "MIGHT": "힘", "INTELLECT": "지능", "PERSONALITY": "신앙",
+    "ENDURANCE": "체질", "SPEED": "속도", "ACCURACY": "명중", "LUCK": "행운",
+}
+_MM2_RES_ELEM_KO = {
+    "MAGIC": "마법", "ENERGY": "에너지", "FIRE": "화염", "SLEEP": "수면",
+    "ELECTRICITY": "전기", "POISON": "독", "COLD": "냉기", "ACID": "산성",
+}
+
+_MM2_POPUP_FRAME_FG = "#5555FF"
+_MM2_ENCOUNTER_FRAME_FG = "#FFFF55"
+_MM2_POPUP_BG = "#0000AA"
+_MM2_COMMAND_RE = re.compile(r"(?<!\S)[A-Z]-[A-Z][a-z]+(?!\S)")
+# 'A) Skeleton....../Hurt': dots pad the name so every status sits in the same column.
+_MM2_WOUNDED_RE = re.compile(r"([A-Z]\)\s*)([^/]+?)\.*/\s*([A-Za-z]+)")
 
 _MM2_DEATH_VERBS = (
     "GOES DOWN", "DIES", "IS KILLED", "IS ERADICATED",
-    "TURNS TO STONE", "COLLAPSES", "IS ASSASSINATED", "DISINTEGRATED",
+    "TURNS TO STONE", "COLLAPSES", "IS ASSASSINATED", "IS DISINTEGRATED",
 )
 _MM2_AFFLICT_VERBS = (
     "FALLS ASLEEP", "IS CURSED", "IS AGED", "IS POISONED", "IS DISEASED",
@@ -54,14 +134,22 @@ _MM2_AFFLICT_VERBS = (
     "LOST STATISTICS", "LOST LEVEL", "LOST EXPERIENCE", "LOST SPELL POINTS",
     "ITEMS SCRAMBLED",
 )
-_MM2_HIT_RE = re.compile(r"^(?:\d+\s+TIMES?\s+)?HIT(?:\s+\d+\s+TIMES?)?\s+FOR\s+\d+\s+PTS?\.?!?$" )
+_MM2_HIT_RE = re.compile(r"^(?:\d+\s+TIMES?\s+(?:AND\s+)?)?HIT(?:\s+\d+\s+TIMES?)?\s+FOR\s+\d+\s+PTS?\.?!?$" )
 _MM2_MISS_RE = re.compile(r"^(?:ONCE|\d+\s+TIMES?)\s+(?:AND\s+)?MISS(?:ED|ES)!?$")
 _MM2_TAKES_DMG_RE = re.compile(r"^(.+?)\s+(?:RESISTED AND\s+)?TAKES\s+\d+\s+(?:POINTS?(?:\s+OF\s+DAMAGE)?|PTS?\.?)!?$")
 _MM2_NEUTRAL_RE = re.compile(
     r"^(.+?)\s+(?:ATTACKS|FIGHTS|CHARGES|BATTLES|THRUSTS AT|SLASHES AT|STRIKES AT|"
     r"ENGAGES|BACK STABS|CRITICALS|SHOOTS|CASTS(?:\s+A\s+SPELL:)?|BREATHES|"
-    r"SPRAYS POISON|SPRAYS ACID|GAZES|EXPLODES|DRAINS |VAPORIZES VALUABLES|"
+    r"SPRAYS POISON|SPRAYS ACID|GAZES|EXPLODES|DRAINS|VAPORIZES VALUABLES|"
     r"JUGGLES PARTY|FRENZIES|SWARMS|ADVANCES!|WAITS FOR OPENING!|ADDS FRIENDS!)(?:\s|$)"
+)
+
+
+_MCGA_BG_PALETTE = (
+    "#000000", "#0000AA", "#00AA00", "#00AAAA",
+    "#AA0000", "#AA00AA", "#AA5500", "#AAAAAA",
+    "#555555", "#5555FF", "#55FF55", "#55FFFF",
+    "#FF5555", "#FF55FF", "#FFFF55", "#FFFFFF",
 )
 
 
@@ -84,6 +172,8 @@ class MM2ScreenExtractor:
         self._vga_no_text_since = None
         self._vga_confirmed = False
         self._last_inverted = None
+        self._last_bg_colors = None
+        self._last_on_graphic = None
         self.last_encounter_portrait = None
         self.portrait_cache = {}
 
@@ -94,7 +184,14 @@ class MM2ScreenExtractor:
                 data = json.load(f)
             self.glyphs = data.get("glyphs", {})
             self._glyphs_bytes = {bytes.fromhex(k): v for k, v in self.glyphs.items()}
+            self._glyph_popcounts = {
+                k: sum(bin(b).count("1") for b in k)
+                for k, v in self._glyphs_bytes.items()
+                if v != " "
+            }
             self._frame_bytes = {bytes.fromhex(k) for k in data.get("frame_glyphs", [])}
+        else:
+            self._glyph_popcounts = {}
 
     def reset(self):
         self.vga_base = None
@@ -105,6 +202,7 @@ class MM2ScreenExtractor:
         self._vga_bad_streak = 0
         self._vga_no_text_since = None
         self._vga_confirmed = False
+        self._last_on_graphic = None
 
     def decode_cell_glyph(self, rows8):
         """Return (char_or_sentinel, is_known_text, is_inverted)."""
@@ -142,11 +240,17 @@ class MM2ScreenExtractor:
             return None, None
         grid = []
         colors = []
+        bg_colors = []
         inverted_grid = []
+        on_graphic_grid = []
         for row in range(25):
             r_chars = []
             r_cols = []
+            r_bgs = []
             r_inv = []
+            r_graphic = []
+            row_mask15 = [None] * 40
+            row_pop15 = [0] * 40
             base_y = row * 8
             for col in range(40):
                 base_x = col * 8
@@ -158,28 +262,21 @@ class MM2ScreenExtractor:
                         px = buf[off + x]
                         counts[px] = counts.get(px, 0) + 1
                 if len(counts) == 1:
+                    only_px = next(iter(counts))
                     r_chars.append(" ")
                     r_cols.append("#FFFFFF")
+                    r_bgs.append(_MCGA_BG_PALETTE[only_px] if 0 <= only_px < 16 else "#000000")
                     r_inv.append(False)
+                    r_graphic.append(False)
                     continue
 
-                # Background color is pixel[0] or most frequent pixel in cell
-                bg_px = max(counts, key=counts.get)
-                mask = bytearray(8)
+                # Step A: Try black (color 0) background first so wide white glyphs (M, N, B, D, R)
+                # that fill >50% of the 8x8 cell are never misread as inverted white boxes.
+                ch, _known, is_inv = UNKNOWN_CHAR, False, False
                 fg_counts = {}
-                for y in range(8):
-                    off = (base_y + y) * 320 + base_x
-                    m = 0
-                    for x in range(8):
-                        px = buf[off + x]
-                        if px != bg_px:
-                            m |= 0x80 >> x
-                            fg_counts[px] = fg_counts.get(px, 0) + 1
-                    mask[y] = m
-
-                ch, _known, is_inv = self.decode_cell_glyph(mask)
-                if not _known and bg_px != 0:
-                    # Try treating color 0 as background in case text fills >50% of cell
+                cell_bg_px = 0
+                is_graphic = False
+                if 0 in counts:
                     mask0 = bytearray(8)
                     fg0 = {}
                     for y in range(8):
@@ -193,31 +290,167 @@ class MM2ScreenExtractor:
                         mask0[y] = m
                     ch0, k0, inv0 = self.decode_cell_glyph(mask0)
                     if k0:
-                        ch, is_inv, fg_counts = ch0, inv0, fg0
+                        ch, _known, is_inv, fg_counts = ch0, True, inv0, fg0
+                        cell_bg_px = 0
+
+                # Step B: Two-color non-black panels (e.g. blue popup boxes or highlight bars).
+                # Restrict to len(counts) == 2 so 3+ color 3D cells never merge background textures.
+                if not _known and len(counts) == 2:
+                    edge_counts = {}
+                    for ex, ey in ((0, 7), (7, 7), (0, 0), (7, 0), (3, 7), (4, 7)):
+                        ep = buf[(base_y + ey) * 320 + base_x + ex]
+                        edge_counts[ep] = edge_counts.get(ep, 0) + 1
+                    cands = [max(edge_counts, key=edge_counts.get)]
+                    max_px = max(counts, key=counts.get)
+                    if max_px not in cands:
+                        cands.append(max_px)
+                    for bg_px in cands:
+                        mask = bytearray(8)
+                        fg_m = {}
+                        for y in range(8):
+                            off = (base_y + y) * 320 + base_x
+                            m = 0
+                            for x in range(8):
+                                px = buf[off + x]
+                                if px != bg_px:
+                                    m |= 0x80 >> x
+                                    fg_m[px] = fg_m.get(px, 0) + 1
+                            mask[y] = m
+                        ch_c, k_c, inv_c = self.decode_cell_glyph(mask)
+                        if k_c and not inv_c:
+                            ch, _known, is_inv, fg_counts, cell_bg_px = ch_c, True, False, fg_m, bg_px
+                            dom_fg_m = max(fg_m, key=fg_m.get) if fg_m else 15
+                            if bg_px in (7, 10, 11, 14, 15) and dom_fg_m in (0, 1, 4, 8):
+                                is_inv = True
+                            break
+                        if not _known and bg_px == cands[-1]:
+                            ch, _known, is_inv, fg_counts, cell_bg_px = ch_c, k_c, inv_c, fg_m, bg_px
+                            dom_fg_m = max(fg_m, key=fg_m.get) if fg_m else 15
+                            if _known and not is_inv and bg_px in (7, 10, 11, 14, 15) and dom_fg_m in (0, 1, 4, 8):
+                                is_inv = True
+                    if _known and not is_inv and cell_bg_px not in (0, 1):
+                        is_graphic = True
+                        cell_bg_px = 0
+
+                # Step C: Transparent single-foreground-color bitmask on multi-color 3D cells.
+                if not _known:
+                    for fg_c in (15, 14, 11, 10, 13, 12, 7):
+                        cnt_fg = counts.get(fg_c, 0)
+                        if not (2 <= cnt_fg <= 52):
+                            continue
+                        mask_fg = bytearray(8)
+                        for y in range(8):
+                            off = (base_y + y) * 320 + base_x
+                            m = 0
+                            for x in range(8):
+                                if buf[off + x] == fg_c:
+                                    m |= 0x80 >> x
+                            mask_fg[y] = m
+                        ch_fg = self._glyphs_bytes.get(bytes(mask_fg))
+                        if ch_fg is not None and ch_fg != " ":
+                            ch = ch_fg
+                            _known = True
+                            is_inv = False
+                            fg_counts = {fg_c: cnt_fg}
+                            cell_bg_px = 0
+                            is_graphic = True
+                            break
+
+                # Save px == 15 bitmask for Step D cloud-overlap superset recovery.
+                if ch == UNKNOWN_CHAR and 5 <= counts.get(15, 0) <= 44:
+                    m15 = bytearray(8)
+                    for y in range(8):
+                        off = (base_y + y) * 320 + base_x
+                        m = 0
+                        for x in range(8):
+                            if buf[off + x] == 15:
+                                m |= 0x80 >> x
+                        m15[y] = m
+                    row_mask15[col] = bytes(m15)
+                    row_pop15[col] = counts[15]
 
                 dom_fg = max(fg_counts, key=fg_counts.get) if fg_counts else 15
-                if _known and not is_inv and bg_px in (7, 10, 11, 14, 15) and dom_fg in (0, 1, 4, 8):
-                    is_inv = True
                 r_chars.append(ch)
                 r_inv.append(is_inv)
                 r_cols.append(self._mcga_color_hex(dom_fg))
+                r_bgs.append(_MCGA_BG_PALETTE[cell_bg_px] if 0 <= cell_bg_px < 16 else "#000000")
+                r_graphic.append(is_graphic)
+
+            # Step D: Per-row post-pass when at least one cell was recovered as transparent 3D text.
+            if any(r_graphic):
+                # 1. Cloud-overlap superset recovery (white text touching 1..3 cloud white pixels).
+                for col in range(40):
+                    if r_chars[col] != UNKNOWN_CHAR or row_mask15[col] is None:
+                        continue
+                    near_gfx = any(
+                        0 <= nb < 40 and r_graphic[nb] and r_chars[nb] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
+                        for nb in (col - 2, col - 1, col + 1, col + 2)
+                    )
+                    if not near_gfx:
+                        continue
+                    m15 = row_mask15[col]
+                    p15 = row_pop15[col]
+                    best = None
+                    for gb, ch_g in self._glyphs_bytes.items():
+                        if ch_g == " " or ch_g in "{|}":
+                            continue
+                        p_g = self._glyph_popcounts.get(gb, 0)
+                        diff = p15 - p_g
+                        if p_g >= 5 and 0 < diff <= 3:
+                            if all((m15[y] & gb[y]) == gb[y] for y in range(8)):
+                                cand = (diff, -p_g, ch_g)
+                                if best is None or cand < best:
+                                    best = cand
+                    if best is not None:
+                        r_chars[col] = best[2]
+                        r_inv[col] = False
+                        r_cols[col] = "#FFFFFF"
+                        r_bgs[col] = "#000000"
+                        r_graphic[col] = True
+
+                # 2. Transparent inter-word space recovery (e.g. 'Gateway\ufffdTemple' -> 'Gateway Temple').
+                col = 1
+                while col < 39:
+                    if r_chars[col] == UNKNOWN_CHAR:
+                        c1 = col
+                        while c1 + 1 < 39 and r_chars[c1 + 1] == UNKNOWN_CHAR:
+                            c1 += 1
+                        if (c1 - col + 1) <= 2:
+                            left_ok = r_graphic[col - 1] and r_chars[col - 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
+                            right_ok = r_graphic[c1 + 1] and r_chars[c1 + 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
+                            if left_ok and right_ok:
+                                for cc in range(col, c1 + 1):
+                                    r_chars[cc] = " "
+                                    r_bgs[cc] = "#000000"
+                                    r_graphic[cc] = True
+                        col = c1 + 1
+                    else:
+                        col += 1
+
             grid.append("".join(r_chars))
             colors.append(r_cols)
+            bg_colors.append(r_bgs)
             inverted_grid.append(r_inv)
+            on_graphic_grid.append(r_graphic)
         self._last_inverted = inverted_grid
+        self._last_bg_colors = bg_colors
+        self._last_on_graphic = on_graphic_grid
         return grid, colors
 
     def _decode_ega_cells(self, get_planes_fn):
         grid = []
         colors = []
         inverted_grid = []
+        on_graphic_grid = []
         for row in range(25):
             r_chars = []
             r_cols = []
             r_inv = []
+            r_graphic = []
             base_y = row * 8
             for col in range(40):
                 mask = bytearray(8)
+                mask15 = bytearray(8)
                 planes_rows = []
                 nonzero = False
                 same_planes = True
@@ -225,6 +458,7 @@ class MM2ScreenExtractor:
                     p0, p1, p2, p3 = get_planes_fn(base_y + y, col)
                     m = p0 | p1 | p2 | p3
                     mask[y] = m
+                    mask15[y] = p0 & p1 & p2 & p3
                     if m:
                         nonzero = True
                         if same_planes and not (p0 == p1 == p2 == p3):
@@ -234,11 +468,21 @@ class MM2ScreenExtractor:
                     r_chars.append(" ")
                     r_inv.append(False)
                     r_cols.append("#FFFFFF")
+                    r_graphic.append(False)
                     continue
                 ch, _known, is_inv = self.decode_cell_glyph(mask)
+                is_graphic = False
+                if not _known and not same_planes:
+                    ch15 = self._glyphs_bytes.get(bytes(mask15))
+                    if ch15 is not None and ch15 != " ":
+                        ch = ch15
+                        _known = True
+                        is_inv = False
+                        is_graphic = True
                 r_chars.append(ch)
                 r_inv.append(is_inv)
-                if same_planes:
+                r_graphic.append(is_graphic)
+                if same_planes or is_graphic:
                     r_cols.append("#FFFFFF")
                 else:
                     color_counts = [0] * 16
@@ -253,10 +497,29 @@ class MM2ScreenExtractor:
                                     color_counts[c] += 1
                     dom = max(range(1, 16), key=lambda c: color_counts[c]) if any(color_counts[1:]) else 15
                     r_cols.append(EGA_PALETTE[dom])
+            if any(r_graphic):
+                col = 1
+                while col < 39:
+                    if r_chars[col] == UNKNOWN_CHAR:
+                        c1 = col
+                        while c1 + 1 < 39 and r_chars[c1 + 1] == UNKNOWN_CHAR:
+                            c1 += 1
+                        if (c1 - col + 1) <= 2:
+                            left_ok = r_graphic[col - 1] and r_chars[col - 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
+                            right_ok = r_graphic[c1 + 1] and r_chars[c1 + 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
+                            if left_ok and right_ok:
+                                for cc in range(col, c1 + 1):
+                                    r_chars[cc] = " "
+                                    r_graphic[cc] = True
+                        col = c1 + 1
+                    else:
+                        col += 1
             grid.append("".join(r_chars))
             colors.append(r_cols)
             inverted_grid.append(r_inv)
+            on_graphic_grid.append(r_graphic)
         self._last_inverted = inverted_grid
+        self._last_on_graphic = on_graphic_grid
         return grid, colors
 
     def decode_ega_interleaved(self, buf):
@@ -483,48 +746,121 @@ class MM2ScreenExtractor:
                 return self._last_decoded
         return (None, None, None, None)
 
+    def _starts_shop_item(self, row_str, col, end):
+        """Stock starts at a fixed column, one space from the left menu or touching it: "G-Gather Gold-D) Thief's Pick"."""
+        if row_str[col] not in "-ABCDEF" or (row_str[col] != "-" and row_str[col - 1] != " "):
+            return False
+        m = re.match(r"-?[A-F]\) (\S.*?)(?= {2}| ?\+\d| -\d|\s*$)", row_str[col:end])
+        return bool(m and self.dict._item_ko(m[1].upper()))
+
     def _split_row_spans(self, row_str, row_colors, row_inv):
         spans = []
-        col = 0
         n = len(row_str)
-        while col < n:
-            ch = row_str[col]
-            if ch in (" ", FRAME_CHAR, UNKNOWN_CHAR):
-                col += 1
+        seg_start = 0
+        while seg_start < n:
+            if row_str[seg_start] in (FRAME_CHAR, UNKNOWN_CHAR):
+                seg_start += 1
                 continue
-            start = col
-            space_run = 0
-            while col < n:
-                c = row_str[col]
-                if c in (FRAME_CHAR, UNKNOWN_CHAR):
-                    break
-                if c == " ":
-                    space_run += 1
-                    if space_run >= 2:
-                        break
-                else:
-                    space_run = 0
-                col += 1
-            end = col
-            while end > start and row_str[end - 1] == " ":
-                end -= 1
-            text = row_str[start:end]
-            if text:
+            seg_end = seg_start
+            while seg_end < n and row_str[seg_end] not in (FRAME_CHAR, UNKNOWN_CHAR):
+                seg_end += 1
+            seg = row_str[seg_start:seg_end]
+            stripped = seg.strip()
+            # Keep narrow single-value status boxes like '│Day=  1 │' intact as one span so
+            # 'Day=' and '1' stay together and center cleanly like 'Year= 900' and 'Face= N'.
+            if stripped and (seg_end - seg_start) <= 12 and _MM2_BOX_KV_RE.match(stripped):
+                l_pad = len(seg) - len(seg.lstrip())
+                start = seg_start + l_pad
+                end = start + len(stripped)
                 fg = row_colors[start] if row_colors else "#FFFFFF"
                 inv_flags = [row_inv[i] for i in range(start, end)] if row_inv else []
-                is_inv = any(inv_flags)
-                spans.append((start, end - start, text, fg, is_inv, inv_flags))
+                spans.append((start, end - start, stripped, fg, any(inv_flags), inv_flags))
+                seg_start = seg_end
+                continue
+            col = seg_start
+            while col < seg_end:
+                if row_str[col] == " ":
+                    col += 1
+                    continue
+                if re.match(r"-[A-F]\) \S", row_str[col:seg_end]):  # shop mark: this class cannot use the item
+                    spans.append((col, 1, "-", row_colors[col] if row_colors else "#FFFFFF", False, [False]))
+                    col += 1
+                start = col
+                space_run = 0
+                while col < seg_end:
+                    if row_str[col] == " ":
+                        space_run += 1
+                        if space_run >= 2:
+                            # "A scale!  Who will step on (1-8)?" is one sentence, not two columns.
+                            whole = row_str[start:seg_end].rstrip()
+                            if row_str[col - 2] not in ".!?" or self._translate_span(whole) is None:
+                                break
+                    elif col > start and self._starts_shop_item(row_str, col, seg_end):
+                        break
+                    elif space_run and row_str[col].isalpha() and _MM2_FIELD_RE.fullmatch(row_str, start, col - 1):
+                        break  # a three-digit value reaches the next column: "Mgt=100 SP=28"
+                    else:
+                        space_run = 0
+                    col += 1
+                end = col
+                while end > start and row_str[end - 1] == " ":
+                    end -= 1
+                text = row_str[start:end]
+                # The game pads an item name to 12 columns before its bonus: "3) Mace        +2".
+                item = re.sub(r"^.* found |^[A-Z1-8]\) ?", "", text).upper()
+                bonus = re.match(r" {2,}(\+\d+)(?=[ -]|$)", row_str[end:seg_end])
+                price = re.match(r"(.+\+\d+) ?-\d+K?$", item)  # "2K" is 2000
+                if bonus and self.dict._item_ko(item):
+                    text += " " + bonus[1]
+                    col = end = end + bonus.end()
+                elif price and self.dict._item_ko(price[1]):
+                    text = text[:text.rindex("-")].rstrip()
+                    col = end = start + len(text)
+                if text:
+                    fg = row_colors[start] if row_colors else "#FFFFFF"
+                    inv_flags = [row_inv[i] for i in range(start, end)] if row_inv else []
+                    spans.append((start, end - start, text, fg, any(inv_flags), inv_flags))
+            seg_start = seg_end
         return spans
+
+    party_names = frozenset()  # upper-case names of the current party, set by the overlay
+
+    def _is_party_name(self, text):
+        name = re.sub(r"^[*+]?[A-X1-8](?:\)|-)\s*", "", text.strip())
+        return " ".join(name.split()).upper() in self.party_names
 
     def _translate_span(self, text, ctx=None, combat=None):
         """Translate a single line/segment, preserving hotkeys ('A) ', 'B ...')."""
         t = text.strip()
-        if not t or len(t) <= 1 or t.isdigit():
-            return None
+        if not t or len(t) <= 1 or t.isdigit() or self._is_party_name(t):
+            return None  # character names are never translated, even when one is also a game word
 
+        wounded = _MM2_WOUNDED_RE.fullmatch(t)
+        if wounded:
+            monster = self.dict.monsters.get(wounded[2].strip().upper())
+            condition = self.dict.lookup(wounded[3])
+            if monster and condition:
+                return f"{wounded[1]}{monster} ({condition})"
         ko = self.dict.lookup(t, ctx=ctx, combat=combat)
         if ko is not None:
+            # Lookup upper-cases its input; restore names as the game shows them ('Sir Felgar').
+            for name in re.findall(r"[A-Z][A-Z' ]*[A-Z]", ko):
+                i = t.upper().find(name)
+                if i >= 0:
+                    ko = ko.replace(name, t[i:i + len(name)])
             return ko
+
+        # Arrow prefix on exploration sidebar ('↑ Forward', '↓ Move Back', '← Turn Left', '→ Turn Rght'):
+        if len(t) >= 3 and t[0] in "↑↓←→" and t[1] == " ":
+            ko_rest = self.dict.lookup(t[2:].strip(), ctx=ctx, combat=combat)
+            if ko_rest is not None:
+                return f"{t[0]} {ko_rest}"
+
+        # The game echoes the pressed key right after a prompt: "Fly to (A-E)?B"
+        if len(t) > 4 and t[-2] == "?" and t[-1].isalnum():
+            ko_rest = self.dict.lookup(t[:-1], ctx=ctx, combat=combat)
+            if ko_rest is not None:
+                return f"{ko_rest} {t[-1]}"
 
         m = _HOTKEY_PREFIX_RE.match(t)
         if m:
@@ -541,11 +877,39 @@ class MM2ScreenExtractor:
             if ko_rest is not None:
                 return f"{key} {ko_rest}"
 
+        m_dw = _MM2_DASH_WORD_RE.match(t)
+        if m_dw:
+            ko_rest = self.dict.lookup(m_dw.group(1).strip(), ctx=ctx, combat=combat)
+            if ko_rest is not None:
+                return f"- {ko_rest}"
+
+        m_ndw = _MM2_NUM_DASH_WORD_RE.match(t)
+        if m_ndw:
+            ko_rest = self.dict.lookup(m_ndw.group(2).strip(), ctx=ctx, combat=combat)
+            if ko_rest is not None:
+                return f"{m_ndw.group(1)} - {ko_rest}"
+
         m_yn = _MM2_PROMPT_YN_RE.match(t)
         if m_yn:
             ko_body = self.dict.lookup(m_yn.group(1), ctx=ctx, combat=combat)
             if ko_body is not None:
                 return f"{ko_body} (Y/N)?"
+
+        m_sw = _MM2_STAR_WRAP_RE.match(t)
+        if m_sw and m_sw.group(1) == m_sw.group(3):
+            ko_inner = self.dict.lookup(m_sw.group(2), ctx=ctx, combat=combat)
+            if ko_inner is not None:
+                return f"{m_sw.group(1)} {ko_inner} {m_sw.group(3)}"
+
+        if t.endswith("!!"):  # "is eradicated!!" + "!"
+            ko_rest = self.dict.lookup(t.rstrip("!") + "!", ctx=ctx, combat=combat)
+            if ko_rest is not None:
+                return ko_rest
+
+        if t.startswith("[ "):  # "[ Exit to DOS (Y/N)?  ]"
+            ko_rest = self.dict.lookup(t[2:], ctx=ctx, combat=combat)
+            if ko_rest is not None:
+                return f"[ {ko_rest}"
 
         stripped = t.strip('"').strip()
         if stripped and stripped != t:
@@ -560,12 +924,56 @@ class MM2ScreenExtractor:
         if span_text.upper() == "-----(EQUIPPED)-------(BACKPACK)-----":
             return [(col + 5, 10, span_text[5:15]), (col + 22, 10, span_text[22:32])]
 
+        # 'A-Attack B-Block V-View': keep every command at its original column.
+        cmds = list(_MM2_COMMAND_RE.finditer(span_text))
+        if len(cmds) >= 2 and not _MM2_COMMAND_RE.sub("", span_text[cmds[0].start():]).strip():
+            parts = [(0, span_text[:cmds[0].start()].rstrip())] + [(c.start(), c[0]) for c in cmds]
+            parts = [(off, s) for off, s in parts if s]
+            if all(self._translate_span(s) for _, s in parts):
+                return [(col + off, len(s), s) for off, s in parts]
+
+        # The icon is drawn separately so the command stays at its original column.
+        m_arr = _MM2_ARROW_LABEL_RE.match(span_text)
+        if m_arr:
+            return [(col + m_arr.start(1), len(m_arr.group(1)), m_arr.group(1))]
+
         m = _SPLIT_TWO_HOTKEYS_RE.match(span_text.upper())
         if m:
             left = span_text[: len(m.group(1))]
             right = span_text[m.start(3) :]
             if self.dict.lookup(left) is not None and self.dict.lookup(right) is not None:
                 return [(col, len(left), left), (col + m.start(3), len(right), right)]
+
+        m_cond = _MM2_SPLIT_COND_RE.match(span_text)
+        if m_cond:
+            return [
+                (col, len(m_cond.group(1)), m_cond.group(1)),
+                (col + m_cond.start(3), len(m_cond.group(3)), m_cond.group(3)),
+            ]
+
+        m_rc = _MM2_SPLIT_ROSTER_CLS_RE.match(span_text)
+        if m_rc:
+            return [
+                (col, len(m_rc.group(1)), m_rc.group(1)),
+                (col + m_rc.start(3), len(m_rc.group(3)), m_rc.group(3)),
+            ]
+
+        for pat in (
+            _MM2_SPLIT_OPTIONS_HOTKEY_RE,
+            _MM2_SPLIT_SPELLBOOK_LVL_RE,
+            _MM2_SPLIT_PARTY_HP_RE,
+            _MM2_SPLIT_PROTECT_VAL_RE,
+            _MM2_SPLIT_CREATE_STAT_RE,
+            _MM2_SPLIT_RES_NUM_RE,
+            _MM2_SPLIT_CTRL_SLASH_RE,
+            _MM2_SPLIT_NUM_DASH_CLS_RE,
+        ):
+            m_sp = pat.match(span_text)
+            if m_sp:
+                return [
+                    (col, len(m_sp.group(1)), m_sp.group(1)),
+                    (col + m_sp.start(3), len(m_sp.group(3)), m_sp.group(3)),
+                ]
 
         m_ip = _MM2_SLOT_ITEM_PRICE_RE.match(span_text)
         if m_ip:
@@ -576,7 +984,44 @@ class MM2ScreenExtractor:
                     (col, len(m_ip.group(1)), m_ip.group(1)),
                     (col + m_ip.start(4), len(m_ip.group(4)), m_ip.group(4)),
                 ]
+        # The game prints prompts, values and hints separately, often just one space apart
+        # ("Cast Spell Level: 1 'Return' to cast"), so split the row back into phrases we know.
+        if " " in span_text and self._translate_span(span_text) is None:
+            parts = self._segment_known(span_text)
+            if parts:
+                return [(col + off, len(s), s) for off, s in parts]
         return [(col, len(span_text), span_text)]
+
+    def _segment_known(self, text):
+        """Split text at spaces into [(offset, phrase)] that are all translatable or numeric, else None."""
+        words = [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+        # Without a prompt mark this may be a name ('The Hermit'); list rows ('6) The Hermit') always are.
+        if not re.search(r"[:=?!'()-]", text) or re.match(r"[*+]?[A-X1-8](?:\)|-\s)", text):
+            return None
+        dead = set()
+
+        def _from(i):
+            if i == len(words):
+                return []
+            if i in dead:
+                return None
+            start = words[i][0]
+            # Lower-case starts are running prose; leave those to paragraph matching.
+            if not text[start].islower():
+                for j in range(len(words) - 1, i - 1, -1):
+                    part = text[start:words[j][1]]
+                    if part.upper() in ("THE", "A", "AN"):
+                        continue
+                    if (re.fullmatch(r"[\d/%.,+-]+K?", part) or self._is_party_name(part)
+                            or self._translate_span(part) is not None):
+                        rest = _from(j + 1)
+                        if rest is not None:
+                            return [(start, part)] + rest
+            dead.add(i)
+            return None
+
+        parts = _from(0)
+        return parts if parts and len(parts) > 1 else None
 
     def classify_combat_style(self, src_text, party_names, last_actor_side):
         """Return (fg_override_or_None, is_bold, new_last_actor_side) for an MM2 combat log line."""
@@ -595,6 +1040,8 @@ class MM2ScreenExtractor:
         if norm in ("*** SPELL FAILED ***", "* SPELL FAILED *", "NOT ENOUGH PTS", "NOT ENOUGH GEMS"):
             return (COMBAT_UNFAVORABLE_FG, False, last_actor_side)
 
+        if last_actor_side is None and (_MM2_HIT_RE.match(norm) or _MM2_MISS_RE.match(norm)):
+            return (None, False, None)  # attacker's line not on screen: don't guess a side
         if _MM2_HIT_RE.match(norm):
             fg = COMBAT_FAVORABLE_FG if last_actor_side == "party" else COMBAT_UNFAVORABLE_FG
             return (fg, False, last_actor_side)
@@ -643,24 +1090,361 @@ class MM2ScreenExtractor:
 
         return (None, False, last_actor_side)
 
+    def _extract_quickref_directives(self, grid, colors, bg_grid):
+        """Parse MM2 Quick Reference ('Q') top & bottom tables with exact MM2.EXE column alignment."""
+        r_h2 = next(
+            (r for r in range(10, min(15, len(grid))) if "# LVL SL AC AGE GEMS" in grid[r].upper()),
+            None,
+        )
+        r_h1 = next(
+            (
+                r
+                for r in range(0, min(4, len(grid)))
+                if "HIT POINTS" in grid[r].upper() and "SPELL POINTS" in grid[r].upper()
+            ),
+            None,
+        )
+        if r_h2 is None or r_h1 is None or r_h1 >= r_h2:
+            return [], set()
+
+        def _fg(r, c):
+            return colors[r][c] if colors and r < len(colors) and c < len(colors[r]) else "#FFFFFF"
+
+        def _bg(r, c):
+            return bg_grid[r][c] if bg_grid and r < len(bg_grid) and c < len(bg_grid[r]) else "#000000"
+
+        def _emit(r, c, span, text, src, translated, align="left", center_col=None, fg=None, bg=None):
+            d = {
+                "row": r,
+                "col": c,
+                "span_cols": span,
+                "rows": 1,
+                "text": text,
+                "fg": fg or _fg(r, c),
+                "bg": bg or _bg(r, c),
+                "align": align,
+                "src": src,
+                "translated": translated,
+                "inv_run": None,
+                "inv_bg": "#E2E8F0",
+            }
+            if center_col is not None:
+                d["center_col"] = center_col
+            return d
+
+        qr_dirs = []
+        reserved = {r_h1, r_h2}
+
+        # Top table header (r_h1): '#     Name    Hit Points  Spell Points'
+        qr_dirs.append(_emit(r_h1, 1, 2, "#", "#", False, align="left"))
+        qr_dirs.append(_emit(r_h1, 4, 10, "이름", "Name", True, align="center", center_col=8.5))
+        qr_dirs.append(_emit(r_h1, 15, 10, "체력(HP)", "Hit Points", True, align="center", center_col=20.0))
+        qr_dirs.append(_emit(r_h1, 27, 12, "주문력(SP)", "Spell Points", True, align="center", center_col=31.0))
+
+        # Top data rows (1)..8) cur_hp /max_hp cur_sp /max_sp)
+        for r in range(r_h1 + 1, r_h2):
+            line = grid[r].replace(FRAME_CHAR, " ")
+            if not re.match(r"^[1-8]\)", line[1:39].strip()):
+                continue
+            reserved.add(r)
+            name_hp = line[1:20].rstrip()
+            m_nh = _MM2_QUICKREF_TOP_HP_RE.match(name_hp)
+            if m_nh:
+                name_part = m_nh.group(1).strip()
+                hp_cur = m_nh.group(3)
+                qr_dirs.append(_emit(r, 1, len(name_part), name_part, name_part, False, align="left"))
+                digit_col = 1 + m_nh.start(3)
+                c_hp = min(digit_col, 15)
+                span_hp = max(4, digit_col + len(hp_cur) - c_hp)
+                qr_dirs.append(_emit(r, c_hp, span_hp, hp_cur, hp_cur, False, align="right"))
+            elif name_hp.strip():
+                nm = name_hp.strip()
+                qr_dirs.append(_emit(r, 1, len(nm), nm, nm, False, align="left"))
+
+            hp_max = line[20:27].strip()
+            if hp_max:
+                qr_dirs.append(_emit(r, 20, max(3, len(hp_max)), hp_max, hp_max, False, align="left"))
+
+            slash_sp = line.find("/", 27, 36)
+            if slash_sp != -1:
+                sp_cur = line[27:slash_sp].strip()
+                if sp_cur:
+                    qr_dirs.append(_emit(r, 27, max(3, slash_sp - 27), sp_cur, sp_cur, False, align="right"))
+                sp_max = line[slash_sp:39].strip()
+                if sp_max:
+                    qr_dirs.append(_emit(r, slash_sp, max(3, len(sp_max)), sp_max, sp_max, False, align="left"))
+            else:
+                sp_cur = line[27:32].strip()
+                if sp_cur:
+                    qr_dirs.append(_emit(r, 27, 4, sp_cur, sp_cur, False, align="right"))
+                sp_max = line[32:39].strip()
+                if sp_max:
+                    qr_dirs.append(_emit(r, 32, max(3, len(sp_max)), sp_max, sp_max, False, align="left"))
+
+        # Bottom table header (r_h2): '# Lvl SL AC Age Gems  Food Condition  '
+        bot_cols = [
+            (1, 2, "left", None, "#", "#"),
+            (3, 3, "center", 4.5, "레벨", "Lvl"),
+            (7, 2, "center", 8.2, "주Lv", "SL"),
+            (10, 2, "center", 11.0, "방어", "AC"),
+            (13, 3, "center", 14.8, "나이", "Age"),
+            (17, 4, "center", 18.8, "보석", "Gems"),
+            (23, 4, "center", 24.8, "식량", "Food"),
+            (28, 10, "left", None, "상태", "Condition"),
+        ]
+        for c, sp, al, cc, ko_h, src_h in bot_cols:
+            qr_dirs.append(_emit(r_h2, c, sp, ko_h, src_h, ko_h != "#", align=al, center_col=cc))
+
+        # Bottom data rows (1)..8) Lvl SL AC Age Gems Food Condition)
+        data_windows = (
+            (4, 8, 4.5),
+            (8, 10, 8.2),
+            (10, 14, 11.0),
+            (14, 18, 14.8),
+            (18, 24, 18.8),
+            (24, 28, 24.8),
+        )
+        for r in range(r_h2 + 1, min(23, len(grid))):
+            line = grid[r].replace(FRAME_CHAR, " ")
+            if not re.match(r"^[1-8]\)", line[1:39].strip()):
+                continue
+            reserved.add(r)
+            slot_s = line[1:3].strip()
+            if slot_s:
+                qr_dirs.append(_emit(r, 1, 2, slot_s, slot_s, False, align="left"))
+            for ws, we, cc in data_windows:
+                seg = line[ws:we]
+                val = seg.strip()
+                if val:
+                    c_start = ws + (len(seg) - len(seg.lstrip()))
+                    qr_dirs.append(
+                        _emit(r, c_start, len(val), val, val, False, align="center", center_col=cc)
+                    )
+            cond_seg = line[28:39]
+            cond_raw = cond_seg.strip()
+            if cond_raw:
+                cond_ko = self.dict.lookup(cond_raw, ctx="quickref_cond") or cond_raw
+                qr_dirs.append(
+                    _emit(r, 28, max(len(cond_raw), 9), cond_ko, cond_raw, cond_ko != cond_raw, align="left")
+                )
+
+        return qr_dirs, reserved
+
+    def _extract_viewport_overlays(self, grid, colors, on_graphic_grid, cipher_reserved, popup=None):
+        """Extract & translate single/multi-line signs and speeches inside the 3D viewport (cols 1..26, rows 1..15)
+        independently of the right-hand OPTIONS sidebar (cols 28..38).
+        """
+        if len(grid) < 16 or sum(1 for r in range(1, 16) if len(grid[r]) > 27 and grid[r][27] == FRAME_CHAR) < 10:
+            return [], grid
+
+        # A popup covers the right part of the viewport; its text belongs to the popup, not to the picture.
+        ends = {r: min(27, popup[2]) for r in range(popup[0], popup[1] + 1)} if popup else {}
+        vp_rows = []
+        for r in range(1, 16):
+            if r in cipher_reserved:
+                continue
+            vp = grid[r][1:ends.get(r, 27)]
+            text_cols = [1 + idx for idx, ch in enumerate(vp) if ch not in (" ", UNKNOWN_CHAR, FRAME_CHAR)]
+            if not text_cols:
+                continue
+            clean = " ".join(vp.replace(UNKNOWN_CHAR, " ").replace(FRAME_CHAR, " ").split())
+            if len(clean) <= 1 or not any(c.isalpha() for c in clean):
+                continue
+            c_min = text_cols[0]
+            c_max = text_cols[-1] + 1
+            is_gfx = bool(on_graphic_grid and any(on_graphic_grid[r][c] for c in range(c_min, c_max))) or (UNKNOWN_CHAR in vp)
+            vp_rows.append({"row": r, "c_min": c_min, "c_max": c_max, "clean": clean, "is_gfx": is_gfx})
+
+        if not vp_rows:
+            return [], grid
+
+        new_grid = list(grid)
+        vp_directives = []
+        i = 0
+        while i < len(vp_rows):
+            matched = False
+            max_cnt = min(14, len(vp_rows) - i)
+            for count in range(max_cnt, 0, -1):
+                grp = vp_rows[i : i + count]
+                if count > 1 and any(not (1 <= grp[k]["row"] - grp[k - 1]["row"] <= 2) for k in range(1, count)):
+                    continue
+                src = " ".join(g["clean"] for g in grp)
+                ko = self.dict.lookup_sentence(src) or self.dict.lookup_compound_sentence(src)
+                if ko is None and count == 1:
+                    ko = self.dict.lookup(src, combat=False) or self._translate_span(src, combat=False)
+                if ko is not None:
+                    r_start = grp[0]["row"]
+                    r_end = grp[-1]["row"]
+                    min_c = min(g["c_min"] for g in grp)
+                    max_end = max(g["c_max"] for g in grp)
+                    vp_directives.append({
+                        "row": r_start,
+                        "col": min_c,
+                        "span_cols": max_end - min_c,
+                        "rows": r_end - r_start + 1,
+                        "text": ko,
+                        "fg": "#FFFFFF",
+                        "bg": "#0B0F19",
+                        "align": "center",
+                        "center_col": 14.0,
+                        "box_l": 1,
+                        "box_r": 27,
+                        "src": src,
+                        "translated": True,
+                        "on_graphic": True,
+                    })
+                    for rr in range(r_start, r_end + 1):
+                        end = ends.get(rr, 27)
+                        new_grid[rr] = new_grid[rr][:1] + " " * (end - 1) + new_grid[rr][end:]
+                    i += count
+                    matched = True
+                    break
+            if not matched:
+                i += 1
+        return vp_directives, new_grid
+
+    @staticmethod
+    def is_combat_screen(grid):
+        if not grid:
+            return False
+        return any(token in line.upper() for line in grid for token in (
+            "D-DELAY P-PROT Q-QUICK", "OPTIONS FOR:", "F-FIGHT", "ROUND #")
+        ) or grid[0].lstrip().upper().startswith("COMBAT")
+
+    @staticmethod
+    def _find_popup(grid, colors, bg_grid):
+        """Return (top, bottom, left, right) text rows/border columns of a popup (blue or yellow frame, or blue panel) drawn over another screen."""
+        def _is_text_row(r, left, right):
+            if r >= len(grid) or len(grid[r]) <= right or {FRAME_CHAR, UNKNOWN_CHAR} & set(grid[r][left + 1:right]):
+                return False
+            if bg_grid and bg_grid[r][left + 1] == bg_grid[r][right - 1] == _MM2_POPUP_BG:
+                return {grid[r][left], grid[r][right]} <= {FRAME_CHAR, UNKNOWN_CHAR}
+            return any(
+                all(grid[r][c] == FRAME_CHAR and colors[r][c] == fg for c in (left, right))
+                for fg in (_MM2_POPUP_FRAME_FG, _MM2_ENCOUNTER_FRAME_FG)
+            )
+
+        for top, row in enumerate(grid if colors else ()):
+            frames = [c for c, ch in enumerate(row) if ch in (FRAME_CHAR, UNKNOWN_CHAR)]
+            for left, right in zip(frames, frames[1:]):
+                bottom = top
+                while right - left >= 10 and _is_text_row(bottom, left, right):
+                    bottom += 1
+                # An encounter list may hold a single monster; its yellow frame must then close above and below.
+                closed = bottom > top > 0 and bottom < len(grid) and colors[top][left] == _MM2_ENCOUNTER_FRAME_FG and all(
+                    set(grid[r][left:right + 1]) <= {FRAME_CHAR, UNKNOWN_CHAR} for r in (top - 1, bottom)
+                )
+                if bottom - top >= 3 or closed:
+                    return top, bottom - 1, left, right
+        return None
+
+    def _join_wrapped_combat_lines(self, grid, colors, reserved):
+        """A combat message longer than its 38-column box continues on the next row, cut mid-word."""
+        def translate(text):
+            ko = self._translate_span(text, combat=True)
+            rest = ko or "xx"
+            for name in self.party_names:
+                rest = re.sub(re.escape(name), "", rest, flags=re.I)
+            return None if re.search(r"[A-Za-z]{2,}", rest) else ko
+
+        out = []
+        for r in range(15, min(17, len(grid) - 1)):
+            head, tail = grid[r][1:39], grid[r + 1][1:39].strip()
+            if r in reserved or not tail or UNKNOWN_CHAR in head + tail or FRAME_CHAR in head + tail:
+                continue
+            if head.rstrip()[-1:] in ("", ".", "!") or len(head.rstrip()) + 1 + len(tail.split()[0]) <= 38:
+                continue
+            if translate(head.strip()):
+                continue
+            src = head.strip() + tail
+            ko = translate(src)
+            if ko is None:
+                src = f"{head.strip()} {tail}"
+                ko = translate(src)
+            if ko:
+                col = 1 + len(head) - len(head.lstrip())
+                out.append({"row": r, "col": 1, "span_cols": 38, "rows": 2, "text": ko, "src": src, "translated": True,
+                            "fg": colors[r][col] if colors and r < len(colors) and colors[r] else "#FFFFFF",
+                            "bg": "#000000", "align": "left"})
+                reserved.update((r, r + 1))
+        return out
+
+    def _join_column_sentences(self, grid, directives, raw_spans):
+        """Join a sentence wrapped inside one column, even when another column shares its rows.
+
+        "You need 1242" / "more experience." sits beside the training menu, so neither the
+        full-width paragraph pass nor the consecutive-span pass sees the two halves together.
+        Replaces already translated halves; returns the raw_spans indexes that were consumed.
+        """
+        spans = [(s[0], s[1], s[2], s[3], s[4], s[5], i) for i, s in enumerate(raw_spans) if not s[7]]
+        spans += [
+            (d["row"], d["col"], d["span_cols"], d["src"], d["fg"], d["bg"], d)
+            for d in directives
+            if d.get("rows", 1) == 1 and d.get("src") and d.get("fg") != "#111827" and not d.get("inv_run")
+        ]
+        spans.sort(key=lambda s: s[:2])
+        used, gone = set(), set()
+        for n, first in enumerate(spans):
+            if n in gone or re.match(r"[1-8]\)\s", first[3]):  # "1) Sir Felgar" names a character
+                continue
+            chain = [n]
+            for k in range(n + 1, len(spans)):
+                r, c, ln = spans[k][:3]
+                pr, pc, pl = spans[chain[-1]][:3]
+                if r > pr + 1 or len(chain) == 5:
+                    break
+                if (
+                    r == pr + 1 and k not in gone and c < pc + pl and pc < c + ln
+                    and not re.match(r"\S{1,3}[-)]|'|[^=]{1,16}=", spans[k][3])  # a menu item or field starts anew
+                    and _compartment_bounds(grid[r], c, c + ln) == _compartment_bounds(grid[pr], pc, pc + pl)
+                ):
+                    chain.append(k)
+            for size in range(len(chain), 1, -1):
+                group = [spans[k] for k in chain[:size]]
+                joined = " ".join(g[3] for g in group)
+                ko = self.dict.lookup_sentence(joined)
+                if ko is None and any(isinstance(g[6], int) for g in group):
+                    ko = self._translate_span(joined, combat=False)
+                price = None
+                if ko is None:  # a menu price one space after the second line
+                    price = re.fullmatch(r"(.+?) (\d+)", joined)
+                    if price and group[-1][3] == price[2]:
+                        price = None  # a number alone on its line is another field: "Lvl" above "1"
+                    ko = price and self.dict.lookup_sentence(price[1])
+                if ko is None:
+                    continue
+                col = min(g[1] for g in group)
+                directives[:] = [d for d in directives if not any(g[6] is d for g in group)]
+                used.update(g[6] for g in group if isinstance(g[6], int))
+                gone.update(chain[:size])
+                directives.append({
+                    "row": first[0], "col": col, "span_cols": max(g[1] + g[2] for g in group) - col,
+                    "rows": size, "text": ko, "fg": first[4], "bg": first[5], "align": "left",
+                    "src": joined, "translated": True,
+                })
+                if price:
+                    last, n_price = group[-1], len(price[2])
+                    directives[-1]["span_cols"] -= n_price + 1
+                    directives[-1]["src"] = price[1]
+                    directives.append({
+                        "row": last[0], "col": last[1] + last[2] - n_price, "span_cols": n_price, "rows": 1,
+                        "text": price[2], "fg": last[4], "bg": last[5], "align": "left",
+                        "src": price[2], "translated": True,
+                    })
+                break
+        return used
+
     def extract_directives(self, grid, colors=None, ctx=None, incap_slots=None, incap_names=None):
         if not grid:
             return []
         num_rows = min(25, len(grid))
-        is_combat = (
-            len(grid) >= 2
-            and (
-                grid[0].lstrip().upper().startswith("COMBAT")
-                or grid[1].lstrip().upper().startswith("ROUND #")
-                or any(
-                    "D-DELAY P-PROT Q-QUICK" in r.upper()
-                    or "OPTIONS FOR:" in r.upper()
-                    or ("F-FIGHT" in r.upper() and "B-BLOCK" in r.upper())
-                    for r in grid[:num_rows]
-                )
-            )
-        )
+        # In MM2.CH, '{' (0x7B) is a horizontal box/underline bar and '|' (0x7C) is a vertical bar;
+        # neither ever appears as English text. Convert them to FRAME_CHAR so borders are never overwritten.
+        grid = [row.replace("{", FRAME_CHAR).replace("|", FRAME_CHAR) for row in grid]
+        is_combat = self.is_combat_screen(grid)
         inv_grid = getattr(self, "_last_inverted", None)
+        bg_grid = getattr(self, "_last_bg_colors", None)
+        on_graphic_grid = getattr(self, "_last_on_graphic", None)
         cipher_reserved = set()
         if not is_combat:
             # Leave the two-line colored ciphers in the original pixel grid, including spaces.
@@ -672,18 +1456,98 @@ class MM2ScreenExtractor:
                     s1 = grid[r + 1][b1[0] : b1[1]].strip()
                     if s0 and s1 and text_hash(s0 + " " + s1) in self.dict.verbatim_pairs:
                         cipher_reserved.update((r, r + 1))
+        # 0x17 is the status tick. '$', '<' and '>' share bitmaps with
+        # directional arrows, so replace them only in directional commands.
+        icons = []
+        for r, line in enumerate(grid):
+            if r in cipher_reserved:
+                continue
+            for match in re.finditer(r"✓|[↑↓←→]|[$<>](?=\s+(?:Forward|Move Back|Turn Left|Turn Rght)\b)", line, re.I):
+                c = match.start()
+                symbol = {"$": "↑", "<": "←", ">": "→"}.get(match[0], match[0])
+                fg = colors[r][c] if colors and r < len(colors) and c < len(colors[r]) else "#FFFFFF"
+                bg = bg_grid[r][c] if bg_grid and r < len(bg_grid) and c < len(bg_grid[r]) else "#000000"
+                icons.append(dict(row=r, col=c, span_cols=1, rows=1, fg=fg, bg=bg,
+                                  src=match[0], text=symbol, translated=True, align="center", symbol=True))
+                if symbol == "✓":
+                    grid[r] = grid[r][:c] + " " + grid[r][c+1:]
+        # A popup hides parts of the screen below it: match its paragraphs on their own and
+        # drop the clipped word fragments ('Rght', 'rols') left beside its border.
+        popup = self._find_popup(grid, colors, bg_grid)
+        popup_directives, clipped = [], []
+        if popup:
+            top, bottom, left, right = popup
+            inner = [
+                " " * (left + 1) + row[left + 1:right] + " " * (40 - right) if top <= r <= bottom else " " * 40
+                for r, row in enumerate(grid)
+            ]
+            # Blank rows separate the title from the body, so match each block before joining blocks.
+            done = set()
+            blocks = [list(g) for blank, g in itertools.groupby(range(num_rows), lambda r: not inner[r].strip()) if not blank]
+            for rows in blocks + [range(num_rows)]:
+                found, _ = match_paragraphs(self.dict, inner, colors, inv_grid,
+                                               skip_rows=done | (set(range(num_rows)) - set(rows)), bg_colors=bg_grid)
+                popup_directives += found
+                for d in found:
+                    done.update(range(d["row"], d["row"] + d["rows"]))
+            for d in popup_directives:
+                d["align"], d["center_col"] = "center", (left + 1 + right) / 2
+                for r in range(d["row"], d["row"] + d["rows"]):
+                    grid[r] = grid[r][:left + 1] + " " * (right - left - 1) + grid[r][right:]
+            for r in range(max(0, top - 1), min(num_rows, bottom + 2)):
+                for c, slen, txt, *_ in self._split_row_spans(grid[r], None, None):
+                    if (0 < c - right <= 2 or 0 <= left - (c + slen) <= 1) and self._translate_span(txt) is None:
+                        clipped.append(dict(row=r, col=c, span_cols=slen, rows=1, fg="#FFFFFF", bg="#000000",
+                                            src=txt, text="", translated=True, align="left"))
+                        grid[r] = grid[r][:c] + " " * slen + grid[r][c + slen:]
+        vp_directives = []
+        qr_directives = []
+        qr_reserved = set()
+        if not is_combat:
+            qr_directives, qr_reserved = self._extract_quickref_directives(grid, colors, bg_grid)
+            vp_directives, grid = self._extract_viewport_overlays(grid, colors, on_graphic_grid, cipher_reserved | qr_reserved, popup)
         directives, reserved = (
             ([], set())
             if is_combat
-            else match_paragraphs(self.dict, grid, colors, inv_grid, skip_rows=cipher_reserved)
+            else match_paragraphs(self.dict, grid, colors, inv_grid, skip_rows=cipher_reserved | qr_reserved, bg_colors=bg_grid)
         )
+        # A row of separate columns ("'E' Equip      'G' Gather  'R' Remove") may also be a known sentence;
+        # joining it would lose the column positions, so leave it to the per-column pass.
+        for d in [d for d in directives if d["rows"] == 1 and "  " in d["src"]]:
+            cells = _MCGA_SPLIT_RE.split(d["src"].strip())
+            if len(cells) > 1 and all(self._translate_span(s) for s in cells):
+                directives.remove(d)
+                reserved.discard(d["row"])
+        if qr_directives:
+            directives.extend(qr_directives)
+            reserved.update(qr_reserved)
+        if vp_directives:
+            directives.extend(vp_directives)
         reserved.update(cipher_reserved)
         if not ctx and any(
             row.replace(FRAME_CHAR, " ").strip().upper().startswith(("SPELL BOOK", "CAST SPELL LEVEL:"))
             for row in grid
         ):
             ctx = "spellbook"
+        elif not ctx and any(
+            kw in row for row in grid[:6] for kw in ("(View All)", "Other Towns", "Characters", "Hirelings")
+        ) and any("A-" in row for row in grid[4:12]):
+            ctx = "roster"
+        elif not ctx and any(
+            kw in row for row in grid for kw in ("Press 1-4 to toggle", "1) Sounds")
+        ):
+            ctx = "controls"
+        # Unify the stylized 3-line MM2 main title logo ('MIGHT' / 'and' / 'MAGIC') to '마이트' / '앤' / '매직'.
+        is_logo_banner = (
+            num_rows >= 8
+            and "MIGHT" in grid[1]
+            and "and" in grid[3]
+            and "MAGIC" in grid[5]
+        )
+        logo_word_ko = {1: ("MIGHT", "마이트"), 3: ("AND", "앤"), 5: ("MAGIC", "매직")}
         raw_spans = []
+        if is_combat:
+            directives += self._join_wrapped_combat_lines(grid, colors, reserved)
         for r in range(num_rows):
             if r in reserved:
                 continue
@@ -692,6 +1556,8 @@ class MM2ScreenExtractor:
             row_has_unk = UNKNOWN_CHAR in grid[r]
             for c, slen, txt, fg, is_inv_span, inv_flags in self._split_row_spans(grid[r], rc, ri):
                 for scol, slen2, stext in self._split_multicol_span(c, txt):
+                    if stext == txt:
+                        slen2 = slen  # closed-up padding still has to be covered on screen
                     off = scol - c
                     sub_flags = inv_flags[off : off + slen2] if inv_flags else []
                     nonspace_cnt = max(1, sum(1 for ch in stext if ch != " "))
@@ -699,7 +1565,7 @@ class MM2ScreenExtractor:
                     is_inv = inv_cnt > (nonspace_cnt / 2.0)
 
                     inv_run = None
-                    inv_bg = "#E2E8F0"
+                    inv_bg = "#FFFFFF"
                     if not is_inv and inv_cnt > 0:
                         first = next((idx for idx, flag in enumerate(sub_flags) if flag), None)
                         if first is not None and first <= 3:
@@ -707,44 +1573,144 @@ class MM2ScreenExtractor:
                             while last < len(sub_flags) and sub_flags[last]:
                                 last += 1
                             inv_run = (first, last)
+                            if stext.upper() == "ON/OFF":
+                                inv_run = (0, 2) if first == 0 else (3, 5)  # 켜기/끄기
                             if rc and (scol + first) < len(rc):
                                 cand = rc[scol + first]
                                 if cand not in ("#FFFFFF", "#CCCCCC", "#000000"):
                                     inv_bg = cand
 
+                    hl_l, hl_r = scol, scol + slen2
                     if is_inv:
                         s_fg = "#111827"
-                        s_bg = "#E2E8F0"
-                        if rc and scol < len(rc) and rc[scol] not in ("#FFFFFF", "#CCCCCC", "#000000"):
+                        s_bg = "#FFFFFF"
+                        rbg = bg_grid[r] if bg_grid and r < len(bg_grid) else []
+                        cell_bg = rbg[scol] if scol < len(rbg) else "#000000"
+                        if cell_bg not in ("#000000", "#0000AA"):
+                            s_bg = cell_bg  # rc holds the letter color when the box itself is colored
+                        elif rc and scol < len(rc) and rc[scol] not in ("#FFFFFF", "#CCCCCC", "#000000"):
                             s_bg = rc[scol]
+                        while hl_l > 0 and hl_l <= len(rbg) and rbg[hl_l - 1] == s_bg and grid[r][hl_l - 1] == " ":
+                            hl_l -= 1
+                        while hl_r < len(rbg) and rbg[hl_r] == s_bg and grid[r][hl_r] == " ":
+                            hl_r += 1
                     else:
                         s_fg = rc[scol] if rc and scol < len(rc) else fg
-                        s_bg = "#000000"
+                        s_bg = (
+                            bg_grid[r][scol]
+                            if bg_grid and r < len(bg_grid) and scol < len(bg_grid[r])
+                            else "#000000"
+                        )
 
                     align = "center" if stext.upper() in ("(EQUIPPED)", "(BACKPACK)") else "left"
-                    ko = self._translate_span(stext, ctx=ctx, combat=is_combat)
+                    if _MM2_SPLIT_ROSTER_CLS_RE.match(txt) and off:
+                        ko = self._translate_span(stext, ctx="roster", combat=is_combat)
+                    elif _MM2_SPLIT_ROSTER_CLS_RE.match(txt):
+                        ko = None  # roster row: the part before the class is a character name
+                    elif is_logo_banner and r in logo_word_ko and stext.strip().upper() == logo_word_ko[r][0]:
+                        ko = logo_word_ko[r][1]
+                    else:
+                        ko = self._translate_span(stext, ctx=ctx, combat=is_combat)
                     if ko is not None:
                         leader = _MENU_LEADER_RE.match(stext)
-                        if leader and not inv_run and ko.startswith(leader[1]):
-                            align = "menu_leader"
-                        elif (
-                            not is_combat
-                            and align == "left"
-                            and not inv_run
-                            and not is_inv
-                            and MM1ScreenExtractor._is_centered_span(grid, r, scol, slen2)
-                        ):
-                            align = "center"
+                        center_col = None
+                        leader_meta = {}
+                        draw_col = scol
+                        draw_span = slen2
+                        m_lc = _MM2_LEADER_CREATE_RE.match(stext)
+                        m_lr = _MM2_LEADER_RES_RE.match(stext) if not m_lc else None
+                        m_lt = _MM2_LEADER_CTRL_RE.match(stext) if not (m_lc or m_lr) else None
+                        if stext.upper() in ("(EQUIPPED)", "(BACKPACK)"):
+                            leader_meta = {"dash_sides": True}  # the Korean is shorter; extend the rule up to it
+                        elif m_lc:
+                            align = "leader_fill"
+                            leader_meta = {
+                                "leader_left": f"{m_lc.group(1).upper()} - {_MM2_CREATE_STAT_KO[m_lc.group(2).upper()]}",
+                                "leader_char": ".",
+                                "leader_right": "=",
+                            }
+                        elif m_lr:
+                            align = "leader_fill"
+                            leader_meta = {
+                                "leader_left": f"{_MM2_RES_ELEM_KO[m_lr.group(1).upper()]} ",
+                                "leader_char": "-",
+                                "leader_right": "",
+                            }
+                        elif m_wound := _MM2_WOUNDED_RE.fullmatch(stext):
+                            name_ko, status_ko = ko[:-1].rsplit(" (", 1)
+                            align = "leader_fill"
+                            leader_meta = {"leader_left": name_ko, "leader_char": ".", "leader_right": f"/{status_ko}"}
+                        elif m_lt:
+                            align = "leader_fill"
+                            lbl_ko = "효과음" if m_lt.group(2).upper() == "SOUNDS" else "이동음"
+                            leader_meta = {
+                                "leader_left": f"{m_lt.group(1)}) {lbl_ko}",
+                                "leader_char": " ",
+                                "leader_right": "/",
+                            }
+                        else:
+                            m_pe = _MM2_PROF_EQ_COL_RE.match(stext)
+                            if m_pe and scol >= 23:
+                                eq_col = scol + stext.index("=")
+                                target_col = eq_col - 5
+                                if target_col < scol and not grid[r][target_col:scol].strip():
+                                    draw_span = (scol + slen2) - target_col
+                                    draw_col = target_col
+                            box_l, box_r = _compartment_bounds(grid[r], scol, scol + slen2)
+                            m_sk_ml = _MM2_SINGLE_KEY_PREFIX_RE.match(stext) if slen2 <= 14 else None
+                            if leader and not inv_run and ko.startswith(leader[1]):
+                                align = "menu_leader"
+                                leader_cols = len(leader[1])
+                            elif m_sk_ml and not inv_run and ko.startswith(m_sk_ml.group(1) + " "):
+                                align = "menu_leader"
+                                leader_cols = 2
+                            elif (  # caption set into a border line, e.g. ('ESC' to go back)
+                                align == "left"
+                                and grid[r][max(0, scol - 3):scol] == FRAME_CHAR * 3 == grid[r][scol + slen2:scol + slen2 + 3]
+                            ):
+                                align = "center"
+                                center_col = scol + slen2 * 0.5
+                            elif (
+                                not is_combat
+                                and align == "left"
+                                and not inv_run
+                                and not is_inv
+                                and _is_underline_anchored(grid, r, scol, scol + slen2, box_l, box_r)
+                            ):
+                                align = "center"
+                                center_col = scol + slen2 * 0.5
+                            elif (
+                                not is_combat
+                                and align == "left"
+                                and not inv_run
+                                and not is_inv
+                                and not _HOTKEY_PREFIX_RE.match(stext)
+                                and not any(ch not in (" ", FRAME_CHAR, UNKNOWN_CHAR) for ch in (grid[r][box_l:scol] + grid[r][scol + slen2 : box_r]))
+                                and MM1ScreenExtractor._is_centered_span(grid, r, scol, slen2)
+                            ):
+                                align = "center"
+                        row_is_gfx = bool(
+                            on_graphic_grid
+                            and r < len(on_graphic_grid)
+                            and any(on_graphic_grid[r][cc] for cc in range(scol, min(40, scol + slen2)))
+                        )
+                        box_l, box_r = _compartment_bounds(grid[r], scol, scol + slen2)
+                        if align == "left" and hl_l < scol and hl_r > scol + slen2 and abs(scol - hl_l - (hl_r - scol - slen2)) <= 1:
+                            # A title centered in its highlight box: repaint the whole box so no edge shows.
+                            draw_col, draw_span, align = hl_l, hl_r - hl_l, "center"
                         directives.append({
                             "row": r,
-                            "col": scol,
-                            "span_cols": slen2,
+                            "col": draw_col,
+                            "span_cols": draw_span,
                             "rows": 1,
                             "text": ko,
-                            "fg": s_fg,
-                            "bg": s_bg,
+                            "fg": "#FFFFFF" if row_is_gfx else s_fg,
+                            "bg": "#0B0F19" if row_is_gfx else s_bg,
                             "align": align,
-                            **({"leader_cols": len(leader[1])} if align == "menu_leader" else {}),
+                            **leader_meta,
+                            **({"center_col": center_col} if center_col is not None else {}),
+                            **({"leader_cols": leader_cols} if align == "menu_leader" else {}),
+                            **({"on_graphic": True, "box_l": box_l, "box_r": box_r} if row_is_gfx else {}),
                             "src": stext,
                             "translated": True,
                             "inv_run": inv_run,
@@ -754,7 +1720,7 @@ class MM2ScreenExtractor:
                         raw_spans.append((r, scol, slen2, stext, s_fg, s_bg, row_has_unk, is_inv, inv_run, inv_bg))
 
         # Multi-line paragraph join (2..14 consecutive untranslated lines)
-        used = set()
+        used = set() if is_combat else self._join_column_sentences(grid, directives, raw_spans)
         for i in range(len(raw_spans)):
             if i in used:
                 continue
@@ -795,11 +1761,14 @@ class MM2ScreenExtractor:
                         matched = True
                         break
             if not matched:
-                if _should_render_untranslated(t0, row_unk0, is_inv0):
-                    if l0 == 1:
-                        u_align = "center"
-                    elif _FORMATION_TOKEN_RE.match(t0):
-                        u_align = "cell_grid"
+                b_l, b_r = _compartment_bounds(grid[r0], c0, c0 + l0)
+                comp_has_unk = UNKNOWN_CHAR in grid[r0][b_l:b_r]
+                # Never overwrite partial untranslated fragments inside the 3D exploration viewport
+                # (e.g. building signs drawn over sky/clouds/stone in cols 1..27, rows 1..15).
+                in_3d_viewport = (not is_combat) and (1 <= r0 <= 15) and b_l <= 1 and b_r <= 28 and comp_has_unk
+                if not in_3d_viewport and _should_render_untranslated(t0, row_unk0, is_inv0):
+                    if l0 == 1 or re.fullmatch(r"1(?:\s+\d)+", t0):
+                        u_align = "center" if l0 == 1 else "cell_grid"
                     else:
                         u_align = "left"
                     directives.append({
@@ -823,14 +1792,15 @@ class MM2ScreenExtractor:
 
         party_by_slot = {}
         if is_combat:
-            for row in grid[14:21]:
-                for entry in _MCGA_SPLIT_RE.split(row.strip()):
+            for row in grid[14:24]:
+                for entry in _MCGA_SPLIT_RE.split(row.replace(FRAME_CHAR, " ").strip()):
                     m_slot = _MM2_SLOT_NAME_RE.fullmatch(entry)
                     if m_slot:
-                        party_by_slot[int(m_slot.group(2))] = " ".join(m_slot.group(3).split()).upper()
-            party_names = set(party_by_slot.values())
+                        party_by_slot[int(m_slot.group(2))] = m_slot.group(3).split("/")[0].strip().upper()
+            party_names = set(party_by_slot.values()) | self.party_names
             last_actor_side = None
-            for d in sorted((d for d in directives if d["row"] >= 19), key=lambda x: (x["row"], x["col"])):
+            # MM2 prints its combat log in the box at rows 15-17, above the party list (MM1: rows 19+).
+            for d in sorted((d for d in directives if d["row"] >= 15), key=lambda x: (x["row"], x["col"])):
                 fg_ov, is_bold, last_actor_side = self.classify_combat_style(
                     d["src"], party_names, last_actor_side
                 )
@@ -865,8 +1835,6 @@ class MM2ScreenExtractor:
                     mf = _MM2_FORMATION_SLOT_RE.match(src_u)
                     if mf and int(mf.group(1)) in incap_slots_set:
                         d["fg"] = INCAP_FG
-                    continue
-                if is_combat and d["row"] >= 19:
                     continue
                 ms = _MM2_SLOT_NAME_RE.match(src_u)
                 if ms and d.get("translated") is False and (
@@ -907,6 +1875,7 @@ class MM2ScreenExtractor:
                 end = start + d.get("rows", 1)
                 if end == start + 1 and (
                     grid[start][box_l:box_r].strip() != d["src"] or _HOTKEY_PREFIX_RE.match(d["src"])
+                    or d["src"][-1:] not in ".!?\"'"  # "Gold=49" is a field, not something being said
                 ):
                     continue
                 if any(
@@ -923,7 +1892,60 @@ class MM2ScreenExtractor:
                     end += 1
                 d["dialogue_end"] = end
 
-        if reserved:
+        # Right-align numeric values sitting right after a leader_fill field, shop item slot,
+        # or Protect sidebar label ('Light', 'Magic', 'Forces') on the same row.
+        leader_rows = {}
+        item_slot_rows = set()
+        protect_rows = set()
+        for d in directives:
+            if d.get("align") == "leader_fill":
+                leader_rows.setdefault(d["row"], []).append(d["col"] + d["span_cols"])
+            elif d.get("rows", 1) == 1 and re.match(r"^[A-F1-8]\)\s*\S", d.get("src", "")):
+                item_slot_rows.add(d["row"])
+            elif d.get("rows", 1) == 1 and d["col"] >= 27 and d.get("src", "").strip().upper() in ("MAGIC", "FORCES", "LIGHT"):
+                protect_rows.add(d["row"])
+        if leader_rows or item_slot_rows or protect_rows:
+            for d in directives:
+                if d.get("rows", 1) != 1:
+                    continue
+                txt = d.get("text", "")
+                if re.fullmatch(r"\d{1,5}[%K]?", txt):
+                    if any(0 <= (d["col"] - end_c) <= 6 for end_c in leader_rows.get(d["row"], ())):
+                        d["align"] = "right"
+                    elif d["row"] in item_slot_rows and d["col"] >= 18:
+                        d["align"] = "right"
+                    elif d["row"] in protect_rows and d["col"] >= 32:
+                        d["align"] = "right"
+                elif d["row"] in protect_rows and d["col"] >= 32 and re.fullmatch(r"\(?\s*\d{1,3}\s*\)", txt):
+                    d["align"] = "right"
+
+        if not is_combat:
+            apply_layout_alignment(grid, directives)
+
+        for icon in icons:
+            if icon["text"] == "✓":
+                entry = re.match(r"\s*([1-8])\)", grid[icon["row"]][icon["col"]+1:])
+                if entry and int(entry[1]) in incap_slots_set:
+                    icon["fg"] = INCAP_FG
+        directives.extend(icons + popup_directives + clipped)
+
+        # Covers are padded to hide scaled glyph edges. Only a popup's outer frame touches its cell edge, so
+        # only text outside it drops the padding; other frames leave a gap, and need it to hide descenders.
+        def _frame_in(r, c0, c1):
+            if not top - 1 <= r <= bottom + 1:
+                return False
+            cols = range(max(c0, left), min(c1, right + 1))
+            return bool(cols) and (r in (top - 1, bottom + 1) or left in cols or right in cols)
+        for d in directives if popup else ():
+            r0, r1, c0, c1 = d["row"], d["row"] + d.get("rows", 1), d["col"], d["col"] + d["span_cols"]
+            if top <= r0 <= bottom and left < c0 < right:
+                continue
+            d["frame_sides"] = "".join(side for side, hit in (
+                ("t", _frame_in(r0 - 1, c0, c1)), ("b", _frame_in(r1, c0, c1)),
+                ("l", c0 > 0 and any(_frame_in(r, c0 - 1, c0) for r in range(r0, r1))),
+                ("r", any(_frame_in(r, c1, c1 + 1) for r in range(r0, r1))),
+            ) if hit)
+        if reserved or icons:
             directives.sort(key=lambda d: (d["row"], d["col"]))
         return directives
 
@@ -985,7 +2007,7 @@ class MM2ScreenExtractor:
         is_combat = (
             grid[0].lstrip().upper().startswith("COMBAT")
             or grid[1].lstrip().upper().startswith("ROUND #")
-            or any("OPTIONS FOR:" in r.upper() for r in grid[18:24])
+            or any("OPTIONS FOR:" in r.upper() for r in grid[14:24])
         )
         if not is_combat:
             return None
@@ -1005,29 +2027,26 @@ class MM2ScreenExtractor:
         by_slot = {i: ch for i, ch in enumerate(party, 1)}
         by_name = {_norm(ch["name"]): ch for ch in party if ch.get("name")}
 
-        for r in range(17, min(24, len(grid))):
+        grid = [line.translate(str.maketrans({FRAME_CHAR: " ", "|": " ", "✓": " "})) for line in grid]
+        for r in range(min(24, len(grid))):
             pos = grid[r].upper().find("OPTIONS FOR:")
             if pos != -1:
                 after = grid[r][pos + len("OPTIONS FOR:") :]
                 for line in (after, *grid[r + 1 : r + 3]):
-                    name = _norm(re.split(r" {2,}", line.strip(), maxsplit=1)[0])
+                    name = _norm(re.split(r" {2,}|\s+[A-Z]-[A-Za-z]", line.strip(), maxsplit=1)[0])
                     if name in by_name:
                         return by_name[name]
 
-        for r in range(min(24, len(grid))):
-            line = grid[r].strip()
-            for idx, ch in enumerate(party, 1):
-                nm = _norm(ch.get("name", ""))
-                if nm and line.upper().startswith(f"{idx}) {nm}"):
-                    if inv_grid and r < len(inv_grid) and any(inv_grid[r]):
-                        return ch
-
+        # inv_grid is no hint here: MM2 inverts a party name for a bad condition (2COMBAT.OVL 0x216C), not for its turn.
         for r in range(15, min(22, len(grid))):
             if "GOLD=" in grid[r][:14].upper() and r > 0:
                 nm = _norm(grid[r - 1][:18])
                 if nm in by_name:
                     return by_name[nm]
 
+        profile = re.match(r"^\s*[A-X1-8]\)\s*([^:]+):", grid[0], re.I)
+        if profile:
+            return by_name.get(_norm(profile[1]))
         m_hdr = re.match(r"^(?:([1-8])\)?\s+)?([A-Za-z0-9' -]{2,15}?)(?:\s{2,}|:|$)", grid[0].strip())
         if m_hdr:
             nm = _norm(m_hdr.group(2))
@@ -1047,13 +2066,18 @@ class MM2ScreenExtractor:
         return None
 
     @staticmethod
-    def detect_cast_spell_level(grid):
-        """Detect entered spell circle (1..9) on MM2 'Cast Spell Level: N' prompt."""
-        if not grid:
-            return None
-        for row in grid:
-            row_u = row.replace(FRAME_CHAR, " ").upper()
-            m = re.search(r"CAST\s+SPELL\s+LEVEL\s*[:=]\s*([1-9])\b", row_u)
+    def cast_prompt(grid):
+        """Return (prompt visible, entered circle), including wrapped input."""
+        rows = [line.replace(FRAME_CHAR, " ").replace("|", " ").strip() for line in grid or ()]
+        for i, line in enumerate(rows):
+            if not re.search(r"\bCAST\s+SPELL\b", line, re.I):
+                continue
+            prompt = " ".join(rows[i:i+2])
+            m = re.search(r"\bCAST\s+SPELL\s+LEVEL\s*[:=]\s*([1-9](?!\d))?", prompt, re.I)
             if m:
-                return int(m.group(1))
-        return None
+                return True, int(m[1]) if m[1] else None
+        return False, None
+
+    @staticmethod
+    def detect_cast_spell_level(grid):
+        return MM2ScreenExtractor.cast_prompt(grid)[1]

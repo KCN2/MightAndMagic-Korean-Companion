@@ -42,6 +42,7 @@ from mm1_state import (
     party_item_ids,
     compute_visible_tiles,
     decode_cell_walls,
+    decode_wall_byte,
     format_mm1_item_special,
     is_char_incapacitated,
     load_mm1_map_icons,
@@ -61,6 +62,8 @@ from mm2_state import (
     read_mm2_items,
     read_mm2_mapdata,
     spell_school_for_mm2_class,
+    mm2_event_inactive,
+    mm2_event_state,
     surface_map_neighbors_mm2,
 )
 from mm3_state import (
@@ -77,6 +80,8 @@ from mm3_state import (
     spell_school_for_mm3_class,
     surface_map_neighbors_mm3,
 )
+
+from map_terrain import is_surface, mm1_edge_color, surface_tile
 
 # Enable Per-Monitor High-DPI Awareness on Windows
 try:
@@ -296,6 +301,7 @@ class MMCompanionApp:
         self._latest_party = []
         self._active_char = None
         self._last_active_char_key = None
+        self._mm2_caster_key = None
         self._last_active_school = None
         self._last_spell_cast_sig = None
         self._cast_spell_level = None
@@ -322,11 +328,12 @@ class MMCompanionApp:
         self._reload_static_data()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+        _set_hi_res_timer(True)
         self.midi_player.set_mode(self.sound_var.get())
+        self.midi_player.start_background_poller()
         self.root.after(120, self._restore_open_popups)
         self.root.after(150, self._tick_companion)
         self.root.after(16, self._tick_hotkeys)
-        self.root.after(16, self._tick_midi)
 
     def _configure_styles(self):
         style = ttk.Style(self.root)
@@ -589,6 +596,17 @@ class MMCompanionApp:
             return
         if gid != self.active_game:
             self._save_explored()
+            reopen = []
+            for key, attr, show in self._popup_specs():
+                win = getattr(self, attr, None)
+                if win and win.winfo_exists():
+                    reopen.append(show)
+                    self._close_popup(key, attr)
+            self._latest_party = []
+            self._latest_snap = None
+            self._cast_spell_level = None
+            self._mm2_combat_screen = False
+            self._set_active_spell_character(None)
             self.active_game = gid
             self.dict_mgr = DictionaryManager(gid)
             self.extractor = (
@@ -604,16 +622,10 @@ class MMCompanionApp:
             self._last_spell_cast_sig = None
             self._dosbox_mute_applied = None
             self._sync_dosbox_mute(force=True)
-            tag = gid.upper()
-            for win_attr, lbl in (
-                ("map_win", "미궁 지도 (F1)"),
-                ("spell_win", "주문 목록 (F2)"),
-                ("item_win", "아이템 도감 (F3)"),
-                ("quest_win", "퀘스트 로그 (F4)"),
-            ):
-                w = getattr(self, win_attr, None)
-                if w and w.winfo_exists():
-                    w.title(f"{tag} {lbl}")
+            self._reload_static_data()
+            for show in reopen:
+                show()
+            return
         self._reload_static_data()
 
     def _reload_static_data(self):
@@ -671,7 +683,7 @@ class MMCompanionApp:
         conf_path = os.path.join(project_dir(), "mm_dosbox.conf")
         wres = self._calc_window_res()
         snd_mode = self.sound_var.get()
-        want_dosbox_sound = (snd_mode == "원본 비프") if gid == "mm1" else (snd_mode != "음소거")
+        want_dosbox_sound = (snd_mode == "원본 비프") if gid in ("mm1", "mm2") else (snd_mode != "음소거")
         nosound_val = "false" if want_dosbox_sound else "true"
         pcspeaker_val = "true" if want_dosbox_sound else "false"
         spkr_line = "mixer spkr 30:30 /NOSHOW\n" if want_dosbox_sound else ""
@@ -785,6 +797,7 @@ class MMCompanionApp:
 
         if self.hook.is_alive():
             self._sync_dosbox_mute()
+        self._sync_midi_target()
         snap = None
         if self.state_reader is not None:
             snap = self.state_reader.read_snapshot()
@@ -823,6 +836,7 @@ class MMCompanionApp:
             MM3State(self.hook, anc) if gid == "mm3"
             else (MM2State(self.hook, anc) if gid == "mm2" else MM1State(self.hook, anc))
         )
+        self._sync_midi_target()
 
     def _update_status_ui(self, snap):
         mdata = self._find_map_by_id(snap["map_index"])
@@ -866,7 +880,7 @@ class MMCompanionApp:
         self._incap_slots = frozenset(incap_slots)
         self._incap_names = frozenset(incap_names)
         self._latest_party = snap["party"]
-        self._in_combat = bool(snap.get("in_combat", False))
+        self._in_combat = bool(snap.get("in_combat", False)) or getattr(self, "_mm2_combat_screen", False)
         self._is_outdoor = snap.get("is_outdoor")
         if self._last_active_char_key:
             active = next((ch for ch in self._latest_party
@@ -896,7 +910,8 @@ class MMCompanionApp:
         x, y = snap["x"], snap["y"]
         if not (0 <= x < size and 0 <= y < size):
             return
-        if size == 16 and getattr(self, "active_game", "mm1") != "mm3":
+        gid = getattr(self, "active_game", "mm1")
+        if size == 16 and gid != "mm3" and not (gid == "mm2" and is_surface(gid, mid_int)):
             vis = compute_visible_tiles(mdata, x, y, snap["facing"], max_dist=3)
         else:
             vis = [
@@ -1047,6 +1062,8 @@ class MMCompanionApp:
             self.spell_ctx_lbl = None
             self._last_spell_cast_sig = None
             self._last_cast_spell_level = None
+            self._spell_level_buttons = {}
+            self._manual_spell_level = None
         elif attr == "quest_win":
             self.quest_nb = None
             self.quest_texts = []
@@ -1077,17 +1094,40 @@ class MMCompanionApp:
             except Exception:
                 pass
 
+    def _choose_spell_level(self, level):
+        self._manual_spell_level = level
+        self._refresh_spell_castability(force=True)
+
+    def _sync_mm2_spell_screen(self, grid, inv_grid):
+        active = self.extractor.detect_active_character(grid, inv_grid, self._latest_party)
+        casting, level = self.extractor.cast_prompt(grid)
+        # The prompt replaces the rows naming the caster, and a half-drawn frame may show neither,
+        # so keep the last named character separately from the current one.
+        if active:
+            self._mm2_caster_key = active["name"].strip().upper()
+        elif casting and self._mm2_caster_key:
+            active = next((ch for ch in self._latest_party
+                           if ch["name"].strip().upper() == self._mm2_caster_key), None)
+        if casting or self._cast_spell_level is not None or active is not self._active_char:
+            self._manual_spell_level = None
+        self._mm2_combat_screen = self.extractor.is_combat_screen(grid)
+        self._in_combat = self._mm2_combat_screen or bool((self._latest_snap or {}).get("in_combat"))
+        self._cast_spell_level = level
+        self._set_active_spell_character(active)
+        self._refresh_spell_castability()
+
     def _refresh_spell_castability(self, force=False):
         if not self.spell_win or not self.spell_win.winfo_exists():
             return
         ch = self._active_char
-        cast_lv = getattr(self, "_cast_spell_level", None)
+        cast_lv = getattr(self, "_cast_spell_level", None) or getattr(self, "_manual_spell_level", None)
         sig = (
             (
                 ch.get("name", ""),
                 ch.get("class", ""),
                 ch.get("level", 0),
                 ch.get("spell_level", 0),
+                ch.get("known_spells"),
                 ch.get("cur_sp", 0),
                 ch.get("cur_hp"),
                 ch.get("gems", 0),
@@ -1131,6 +1171,15 @@ class MMCompanionApp:
                     text=f"{prefix}{ch['name']} (주문Lv{ch['spell_level']} · SP {ch['cur_sp']} · 보석 {ch['gems']}{lv_suffix})"
                 )
 
+        buttons = getattr(self, "_spell_level_buttons", {})
+        if buttons:
+            available = {sp["level"] for sp in self.dict_mgr.spells
+                         if can_cast_fn(ch, sp, in_combat=self._in_combat, is_outdoor=self._is_outdoor)}
+            for lv, btn in buttons.items():
+                enabled = self._cast_spell_level is None and (lv is None or lv in available)
+                btn.configure(state="normal" if enabled else "disabled",
+                              relief="sunken" if lv == cast_lv else "flat",
+                              bg="#36567A" if lv == cast_lv else BG_DARK)
         lv_changed = cast_lv != getattr(self, "_last_cast_spell_level", None)
         spell_tabs = getattr(self, "_spell_tabs", {})
         for school, (tree, row_items) in self.spell_trees.items():
@@ -1152,7 +1201,7 @@ class MMCompanionApp:
                 (castable if ok else disabled).append(iid)
             for pos, iid in enumerate(castable + disabled):
                 tree.move(iid, "", pos)
-            if lv_changed:
+            if lv_changed or (buttons and force):
                 try:
                     tree.yview_moveto(0)
                 except Exception:
@@ -1211,8 +1260,8 @@ class MMCompanionApp:
     def _sync_dosbox_mute(self, force=False):
         if not self.hook.is_alive() or not self.hook.pid:
             return
-        is_mm1 = (self.connected_game or self.active_game) == "mm1"
-        want_mute = (self.sound_var.get() != "원본 비프") if is_mm1 else (self.sound_var.get() == "음소거")
+        has_midi = (self.connected_game or self.active_game) in ("mm1", "mm2")
+        want_mute = (self.sound_var.get() != "원본 비프") if has_midi else (self.sound_var.get() == "음소거")
         key = (self.hook.pid, want_mute)
         if not force and self._dosbox_mute_applied == key:
             return
@@ -1224,12 +1273,11 @@ class MMCompanionApp:
         self._sync_dosbox_mute(force=True)
         self._save_settings()
 
-    def _tick_midi(self):
-        if self.connected_game == "mm1" and self.state_reader is not None and self.anchor is not None and self.hook.is_alive():
-            self.midi_player.poll(self.hook, self.anchor)
+    def _sync_midi_target(self):
+        if self.state_reader is not None and self.anchor is not None and self.hook.is_alive():
+            self.midi_player.set_target(self.connected_game, self.hook, self.anchor)
         else:
-            self.midi_player.stop_note()
-        self.root.after(16, self._tick_midi)
+            self.midi_player.set_target(None, None, None)
 
     # ---------------- Overlay Mode ----------------
     def toggle_overlay(self):
@@ -1289,7 +1337,6 @@ class MMCompanionApp:
 
     def _stop_overlay(self):
         self.overlay_active = False
-        _set_hi_res_timer(False)
         self.ov_btn.config(text="오버레이 켜기", bg="#2F855A")
         if self.ov_win and self.ov_win.winfo_exists():
             self.ov_win.destroy()
@@ -1424,6 +1471,8 @@ class MMCompanionApp:
                     self._last_frame_sig = sig
                     self.extractor.update_encounter_portrait(mode, raw_buf, grid)
                     portrait = self.extractor.get_combat_portrait(grid)
+                    self.extractor.party_names = frozenset(
+                        " ".join(n.split()).upper() for n in party_names if n)
                     directives = self.extractor.extract_directives(
                         grid, colors,
                         incap_slots=self._incap_slots,
@@ -1436,17 +1485,20 @@ class MMCompanionApp:
                         directives, party_names, time.monotonic()
                     )
                     self._render_overlay_directives(render_dirs, w, h, portrait=portrait)
-                    act_slot = self._latest_snap.get("acting_slot") if self._latest_snap else None
-                    if isinstance(self.extractor, MM3ScreenExtractor):
-                        active_ch = self.extractor.detect_active_character(grid, inv_grid, self._latest_party, acting_slot=act_slot)
+                    if isinstance(self.extractor, MM2ScreenExtractor):
+                        self._sync_mm2_spell_screen(grid, inv_grid)
                     else:
-                        active_ch = self.extractor.detect_active_character(grid, inv_grid, self._latest_party)
-                    if isinstance(grid[0], str) and len(grid) >= 2 and (grid[0].lstrip().startswith("COMBAT") or grid[1].lstrip().startswith("ROUND #")):
-                        self._in_combat = True
-                    detect_lv_fn = getattr(self.extractor, "detect_cast_spell_level", None)
-                    self._cast_spell_level = detect_lv_fn(grid) if callable(detect_lv_fn) else None
-                    self._set_active_spell_character(active_ch)
-                    self._refresh_spell_castability()
+                        act_slot = self._latest_snap.get("acting_slot") if self._latest_snap else None
+                        if isinstance(self.extractor, MM3ScreenExtractor):
+                            active_ch = self.extractor.detect_active_character(grid, inv_grid, self._latest_party, acting_slot=act_slot)
+                        else:
+                            active_ch = self.extractor.detect_active_character(grid, inv_grid, self._latest_party)
+                        if isinstance(grid[0], str) and len(grid) >= 2 and (grid[0].lstrip().startswith("COMBAT") or grid[1].lstrip().startswith("ROUND #")):
+                            self._in_combat = True
+                        detect_lv_fn = getattr(self.extractor, "detect_cast_spell_level", None)
+                        self._cast_spell_level = detect_lv_fn(grid) if callable(detect_lv_fn) else None
+                        self._set_active_spell_character(active_ch)
+                        self._refresh_spell_castability()
                 elif self._pending_untrans_reveal:
                     now = time.monotonic()
                     if any((now - ts) >= _UNTRANS_HOLD_SEC for ts in self._untrans_first_seen.values()):
@@ -1513,6 +1565,7 @@ class MMCompanionApp:
         fsize = -max(11, int(ch * 0.85))
         font = (self.font_family, fsize)
         font_bold = (self.font_family, fsize, "bold")
+        geom = []
         for d in directives:
             d_font = font_bold if d.get("bold") else font
             rows = d.get("rows", 1)
@@ -1528,26 +1581,130 @@ class MMCompanionApp:
                 if rows > 1 and d["col"] == 0:
                     x1 = max(x1, float(w))
                 y1 = y0 + rows * ch
-            if d["bg"] == "#000000":
-                rx0 = max(0, int(x0))
-                ry0 = max(0, int(y0) - 1)
-                rx1 = min(w, int(math.ceil(x1)) + 2)
-                ry1 = min(h, int(math.ceil(y1)) + 1)
+            geom.append((d, d_font, rows, x0, y0, x1, y1))
+
+        # Precompute shared left x for each 'block_center_left' group (block centered, lines left-aligned).
+        block_x = {}
+        block_groups = {}
+        for d, d_font, _rows, _x0, _y0, _x1, _y1 in geom:
+            if d.get("align") == "block_center_left" and "block_id" in d and d.get("text"):
+                block_groups.setdefault(d["block_id"], []).append((d, d_font))
+        if block_groups or any(d.get("align") == "leader_fill" or d.get("on_graphic") for d, *_ in geom):
+            metrics_reg = tkfont.Font(root=c, font=font)
+            metrics_bold = tkfont.Font(root=c, font=font_bold)
+        else:
+            metrics_reg = metrics_bold = None
+
+        # Precompute high-contrast union-width plaque rectangles for 3D-viewport graphic overlays
+        # so both the original English glyphs and wider/centered Korean text are cleanly backed.
+        plaque_boxes = {}
+        pad_y_bot = max(3, int(round(ch * 0.06)))
+        for idx_g, (d, d_font, rows, x0, y0, x1, y1) in enumerate(geom):
+            if not (d.get("on_graphic") and d.get("text")):
+                continue
+            m_f = metrics_bold if d_font is font_bold else metrics_reg
+            bl_x = d.get("box_l", 0) * cw
+            br_x = d.get("box_r", 40) * cw
+            if rows == 1:
+                tw = m_f.measure(d["text"]) if m_f else (x1 - x0)
+                align_g = d.get("align", "left")
+                if align_g in ("center", "screen_center"):
+                    cx = (w * 0.5) if align_g == "screen_center" else (d["center_col"] * cw if "center_col" in d else (x0 + x1) * 0.5)
+                    tx0, tx1 = cx - tw * 0.5, cx + tw * 0.5
+                else:
+                    tx0, tx1 = x0 + 2, x0 + 2 + tw
+                px0 = max(bl_x + 2, min(x0, tx0) - 6)
+                px1 = min(br_x - 2, max(x1, tx1) + 6)
+                py0 = max(0, int(y0) - 3)
+                py1 = min(h, int(math.ceil(y1)) + pad_y_bot + 1)
+            else:
+                px0 = max(bl_x + 4, min(x0 - 6, bl_x + cw * 0.5))
+                px1 = min(br_x - 4, max(x1 + 6, br_x - cw * 0.5))
+                wrap_w = max(60, int(px1 - px0 - 12))
+                n_lines = 0
+                if m_f:
+                    for para in d["text"].split("\n"):
+                        cur_l = ""
+                        for tok in para.split():
+                            cand = f"{cur_l} {tok}" if cur_l else tok
+                            if cur_l and m_f.measure(cand) > wrap_w:
+                                n_lines += 1
+                                cur_l = tok
+                            else:
+                                cur_l = cand
+                        n_lines += 1
+                    line_h = m_f.metrics("linespace")
+                else:
+                    n_lines = rows
+                    line_h = int(round(ch))
+                py0 = max(0, int(y0) - 3)
+                py1 = min(h, max(int(math.ceil(y1)) + pad_y_bot, int(py0 + max(1, n_lines) * (line_h + 2) + 10)))
+            plaque_boxes[idx_g] = (px0, py0, px1, py1)
+
+        # Pass 1: cover all original DOSBox glyph pixels first (padded vertically to hide
+        # scaled descender slivers like y/g/, without ever clipping adjacent overlay text).
+        for idx_g, (d, _df, _rows, x0, y0, x1, y1) in enumerate(geom):
+            if idx_g in plaque_boxes:
+                px0, py0, px1, py1 = plaque_boxes[idx_g]
+                c.create_rectangle(px0, py0, px1, py1, fill="#0B0F19", outline="")
+                continue
+            if d["fg"] != "#111827":
+                rx0 = max(0, int(x0) - 2)
+                ry0 = max(0, int(y0) - 2)
+                # DOSBox scaling bleeds edge pixels (e.g. '%') just past the cell.
+                rx1 = min(w, int(math.ceil(x1 + max(2, cw / 12))) + 1)
+                ry1 = min(h, int(math.ceil(y1)) + pad_y_bot)
+                sides = d.get("frame_sides", "")
+                if "l" in sides:
+                    rx0 = int(x0)
+                if "r" in sides:
+                    rx1 = int(math.ceil(x1))
+                if "t" in sides:
+                    ry0 = int(y0)
+                if "b" in sides:
+                    ry1 = int(math.ceil(y1))
             else:
                 rx0, ry0, rx1, ry1 = x0, y0, x1, y1
             c.create_rectangle(rx0, ry0, rx1, ry1, fill=d["bg"], outline="")
+        if block_groups:
+            for bid, grp in block_groups.items():
+                max_tw = max(
+                    (metrics_bold if df is font_bold else metrics_reg).measure(dd["text"])
+                    for dd, df in grp
+                )
+                bl = grp[0][0].get("box_l", 0)
+                br = grp[0][0].get("box_r", 40)
+                comp_cx = ((bl + br) * 0.5) * cw
+                block_x[bid] = max(bl * cw + 4, comp_cx - max_tw * 0.5)
+
+        # Pass 2: draw all text on top of the black cover layer.
+        for idx_g, (d, d_font, rows, x0, y0, x1, y1) in enumerate(geom):
             if d["text"]:
+                if d.get("symbol"):
+                    c.create_text((x0+x1)/2, (y0+y1)/2, anchor="center", text=d["text"],
+                                  fill=d["fg"], font=("Segoe UI Symbol", -max(8, int(min(cw, ch)*0.9))))
+                    continue
                 if "dialogue_end" in d and self._render_dialogue(d, d_font, w, ch, y0):
                     continue
                 if rows > 1:
                     centered = d.get("align") == "center"
-                    c.create_text(
-                        (x0 + x1) * 0.5 if centered else x0 + 2, y0 + 2,
-                        text=d["text"], anchor="n" if centered else "nw",
-                        justify="center" if centered else "left",
-                        width=max(60, int(x1 - x0 - 6)),
-                        fill=d["fg"], font=d_font
-                    )
+                    if idx_g in plaque_boxes:
+                        px0, py0, px1, _py1 = plaque_boxes[idx_g]
+                        c.create_text(
+                            (px0 + px1) * 0.5 if centered else px0 + 6, py0 + 5,
+                            text=d["text"], anchor="n" if centered else "nw",
+                            justify="center" if centered else "left",
+                            width=max(60, int(px1 - px0 - 12)),
+                            fill=d["fg"], font=d_font
+                        )
+                    else:
+                        c.create_text(
+                            (x0 + x1) * 0.5 if centered else x0 + 2, y0 + 2,
+                            text=d["text"], anchor="n" if centered else "nw",
+                            justify="center" if centered else "left",
+                            width=max(60, int(x1 - x0 - 6)),
+                            fill=d["fg"], font=d_font
+                        )
                 else:
                     inv_run = d.get("inv_run")
                     if (
@@ -1597,12 +1754,57 @@ class MMCompanionApp:
                                     x0 + leader_cols * cw + 2, y0 + ch * 0.5,
                                     text=txt[leader_cols:], anchor="w", fill=d["fg"], font=d_font
                                 )
-                        elif align in ("center", "screen_center"):
-                            center_x = w * 0.5 if align == "screen_center" else (x0 + x1) * 0.5
+                        elif align == "leader_fill":
+                            m_f = metrics_bold if d_font is font_bold else metrics_reg
+                            l_txt = d.get("leader_left", txt)
+                            l_ch = d.get("leader_char", ".")
+                            r_txt = d.get("leader_right", "")
+                            ym = y0 + ch * 0.5
                             c.create_text(
+                                x0 + 2, ym, text=l_txt, anchor="w",
+                                fill=d["fg"], font=d_font
+                            )
+                            wl = m_f.measure(l_txt) if m_f else 0
+                            wr = 0
+                            if r_txt:
+                                c.create_text(
+                                    x1 - 2, ym, text=r_txt, anchor="e",
+                                    fill=d["fg"], font=d_font
+                                )
+                                wr = m_f.measure(r_txt) if m_f else 0
+                            if l_ch and l_ch != " " and m_f:
+                                wc = max(1, m_f.measure(l_ch))
+                                gap_l = x0 + 2 + wl + 3
+                                gap_r = x1 - 2 - wr - (2 if r_txt else 0)
+                                avail = gap_r - gap_l
+                                if avail >= wc:
+                                    cnt = int(avail // wc)
+                                    c.create_text(
+                                        gap_r, ym, text=l_ch * cnt, anchor="e",
+                                        fill=d["fg"], font=d_font
+                                    )
+                        elif align == "block_center_left" and d.get("block_id") in block_x:
+                            c.create_text(
+                                block_x[d["block_id"]], y0 + ch * 0.5, text=txt, anchor="w",
+                                fill=d["fg"], font=d_font
+                            )
+                        elif align in ("center", "screen_center"):
+                            if align == "screen_center":
+                                center_x = w * 0.5
+                            elif "center_col" in d:
+                                center_x = d["center_col"] * cw
+                            else:
+                                center_x = (x0 + x1) * 0.5
+                            tid = c.create_text(
                                 center_x, y0 + ch * 0.5, text=txt, anchor="center",
                                 fill=d["fg"], font=d_font
                             )
+                            bb = c.bbox(tid) if d.get("dash_sides") else None
+                            for k in range(d["span_cols"] if bb else 0):
+                                cx0 = x0 + k * cw
+                                if cx0 + cw <= bb[0] or cx0 >= bb[2]:  # same shape as MM2.CH '-'
+                                    c.create_rectangle(cx0 + cw / 8, y0 + ch * 3 / 8, cx0 + cw * 7 / 8,
+                                                       y0 + ch / 2, fill=d["fg"], outline="")
                         elif align == "right":
                             c.create_text(
                                 min(w - 2, x1), y0 + ch * 0.5, text=txt, anchor="e",
@@ -1773,14 +1975,26 @@ class MMCompanionApp:
         if not hint:
             hint = self.dict_mgr.map_event_hints.get(map_key, {}).get(key)
         flags = []
+        game = getattr(self, "active_game", "mm1")
+        terrain = is_surface(game, mid)
+        if terrain:
+            name, _color, _drawing, need = surface_tile(game, mdata, tile_index)
+            if name:
+                flags.append(f"{name} ({need})" if need else name)
+        if game == "mm3":
+            at = 0  # MM3 attributes do not use MM1's danger/anti-magic bits.
         if kind_ko and (kind != "npc" or not hint):
             flags.append(kind_ko)
-        if getattr(self, "active_game", "mm1") == "mm3":
+        if self._event_inactive(mdata, gx, gy, kind):
+            flags.append("현재 비활성")
+        if terrain:
+            walls = {}
+        elif getattr(self, "active_game", "mm1") == "mm3":
             walls = decode_mm3_cell_walls(mdata["cells"][tile_index])
         else:
             walls = decode_cell_walls(mdata["appearance"][tile_index], at, None if getattr(self, "active_game", "mm1") == "mm2" else mid)
         sides = [label for side, label in zip("NESW", ("북", "동", "남", "서"))
-                 if walls[side] in ("grate", "passable_grate")]
+                 if walls.get(side) in ("grate", "passable_grate")]
         if sides:
             flags.append(f"철창 ({'·'.join(sides)})")
         if at & BEHAV_DARK:
@@ -1788,7 +2002,7 @@ class MMCompanionApp:
         if at & BEHAV_ANTI_MAGIC:
             flags.append("마법무효")
         if at & BEHAV_DANGEROUS:
-            flags.append("위험")
+            flags.append("휴식 불가" if getattr(self, "active_game", "mm1") == "mm2" else "위험")
         if not hint and (at & BEHAV_ENCOUNTER or kind == "npc"):
             flags.append("상세 조건 미확인")
         if hint:
@@ -1854,6 +2068,44 @@ class MMCompanionApp:
                 x - dx * r / 2 + dy * r, y - dy * r / 2 - dx * r,
                 fill="#9CCBEB", outline="#253544",
             )
+
+    def _event_inactive(self, mdata, gx, gy, kind):
+        """MM2 fight/trap that is already dealt with, or whose condition (theft, lever, era...) is not met."""
+        if kind not in ("encounter", "trap") or getattr(self, "active_game", "mm1") != "mm2":
+            return False
+        snap, idx = getattr(self, "_map_snap", None), gy * 16 + gx
+        if (snap and snap["map_index"] == mdata["index"] and snap.get("live_appearance") == mdata["appearance"]
+                and mdata["attributes"][idx] & ~snap["live_attributes"][idx] & BEHAV_ENCOUNTER):
+            return True  # the game clears the event bit of the loaded map once the event is over
+        return mm2_event_inactive(mdata["events"].get(f"{gx},{gy}", ()), mm2_event_state(snap))
+
+    @staticmethod
+    def _fade_items_above(c, below, background):
+        """Blend the canvas items drawn after `below` into the tile color (Tk has no transparency)."""
+        def mix(color):
+            pairs = zip(bytes.fromhex(color[1:]), bytes.fromhex(background[1:]))
+            return "#" + "".join(f"{(a * 4 + b * 6) // 10:02X}" for a, b in pairs)
+        for item in c.find_all():
+            if item > below:
+                for option in ("fill", "outline") if c.type(item) not in ("line", "text") else ("fill",):
+                    if c.itemcget(item, option):
+                        c.itemconfig(item, {option: mix(c.itemcget(item, option))})
+
+    @staticmethod
+    def _draw_terrain(c, sx, sy, cell, drawing):
+        """Faint terrain mark: road arms toward the named sides, or a mountain/forest/swamp shape."""
+        cx, cy, r = sx + cell / 2, sy + cell / 2, cell * 0.3
+        if drawing.isupper():
+            ends = {"N": (cx, sy + 1), "S": (cx, sy + cell), "W": (sx + 1, cy), "E": (sx + cell, cy)}
+            for side in drawing:
+                c.create_line(cx, cy, *ends[side], fill="#8A6A48", width=max(2, cell * 0.2), capstyle="round")
+        elif drawing == "mountain":
+            c.create_line(cx - r, cy + r * 0.7, cx, cy - r * 0.7, cx + r, cy + r * 0.7, fill="#8D7668", width=max(1, cell * 0.05))
+        elif drawing == "forest":
+            c.create_polygon(cx, cy - r, cx - r * 0.7, cy + r * 0.7, cx + r * 0.7, cy + r * 0.7, fill="#2C5238", outline="")
+        else:
+            for dy in (-0.4, 0.5):
+                c.create_line(cx - r * 0.8, cy + r * dy, cx + r * 0.8, cy + r * dy, fill="#54705E", width=max(1, cell * 0.05))
 
     @staticmethod
     def _draw_map_icon(c, sx, sy, cell, kind):
@@ -2008,6 +2260,7 @@ class MMCompanionApp:
             return
         moved = False
         if snap:
+            self._map_snap = snap
             cidx = self._find_map_combo_idx(snap["map_index"])
             if cidx is not None:
                 position = (snap["map_index"], snap["x"], snap["y"])
@@ -2048,6 +2301,7 @@ class MMCompanionApp:
             self.map_info_lbl.config(wraplength=w)
             self._describe_map_cell(*self._map_info_cell[1:])
 
+        terrain = is_surface(gid_cur, mid)
         fow_on = self.map_fow.get()
         seen = set(self.explored.get(str(mid), []))
         app = mdata.get("appearance")
@@ -2083,7 +2337,9 @@ class MMCompanionApp:
                 idx = gy * size + gx
                 at = attr[idx]
                 fill = "#1F2937"
-                if gid_cur != "mm3":
+                if terrain:
+                    _name, fill, drawing, _need = surface_tile(gid_cur, mdata, idx, self._find_map_by_id)
+                elif gid_cur != "mm3":
                     if at & BEHAV_DARK:
                         fill = "#0D1117"
                     elif at & BEHAV_ANTI_MAGIC:
@@ -2093,9 +2349,32 @@ class MMCompanionApp:
                 c.create_rectangle(sx, sy, sx + cell, sy + cell, fill=fill, outline="#2A3241")
 
                 kind = self.map_icons.get(str(mid), {}).get(f"{gx},{gy}")
+                if terrain:
+                    if drawing and (not kind or drawing.isupper()):
+                        self._draw_terrain(c, sx, sy, cell, drawing)
                 if kind:
+                    dim = self._event_inactive(mdata, gx, gy, kind)
+                    below = c.find_all()[-1] if dim else 0
                     self._draw_map_icon(c, sx, sy, cell, kind)
-                elif gid_cur != "mm3" and (at & BEHAV_ENCOUNTER):
+                    if dim:
+                        self._fade_items_above(c, below, fill)
+                if terrain:
+                    if gid_cur == "mm1":
+                        # MM1 still has real directional barriers outdoors.
+                        for side, mask, scene in zip("NESW", (64, 16, 4, 1), decode_wall_byte(app[idx])):
+                            x0, y0, x1, y1, dx, dy = edges[side]
+                            tint = mm1_edge_color(mid, idx, side, scene) if scene else None
+                            if tint:
+                                band = max(1, cell // 7)
+                                offset = band / 2
+                                c.create_line(sx+x0+dx*offset, sy+y0+dy*offset,
+                                              sx+x1+dx*offset, sy+y1+dy*offset,
+                                              fill=tint, width=band)
+                            if at & mask:
+                                c.create_line(sx+x0, sy+y0, sx+x1, sy+y1,
+                                              fill="#94A3B8", width=1)
+                    continue
+                if not kind and gid_cur != "mm3" and (at & BEHAV_ENCOUNTER):
                     dr = max(2, cell * 0.12)
                     c.create_oval(
                         sx + cell - dr * 2.2, sy + dr * 0.8,
@@ -2282,6 +2561,17 @@ class MMCompanionApp:
         )
         self.spell_ctx_lbl.pack(side="right", padx=self._s(2))
 
+        self._spell_level_buttons = {}
+        if self.active_game == "mm2":
+            bar = tk.Frame(self.spell_win, bg=BG_DARK)
+            bar.pack(fill="x", padx=self._s(8))
+            for lv in (None, *range(1, 10)):
+                btn = tk.Button(bar, text=str(lv) if lv else "전체", fg="#E2E8F0",
+                                disabledforeground="#64748B", bg=BG_DARK, relief="flat",
+                                font=(self.font_family, 10), padx=self._s(8), pady=1,
+                                command=lambda n=lv: self._choose_spell_level(n))
+                btn.pack(side="left", expand=True, fill="x")
+                self._spell_level_buttons[lv] = btn
         nb = ttk.Notebook(self.spell_win, style="MM.TNotebook")
         nb.pack(fill="both", expand=True, padx=self._s(8), pady=self._s(6))
         self.spell_nb = nb

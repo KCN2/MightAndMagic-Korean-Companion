@@ -154,7 +154,7 @@ _RE_TRAIN_LV = re.compile(r"^TRAINING FOR LEVEL\s+(\d+)$")
 _RE_COST_GOLD = re.compile(r"^COST\s+(\d+)\s+GOLD$")
 _RE_GOLD_EQ = re.compile(r"^GOLD=\s*(\d+)$")
 _RE_NEED_MORE = re.compile(r"^NEED\s+(\d+)\s+MORE$")
-_RE_LIGHT_N = re.compile(r"^LIGHT\s*\((\d+)\)$")
+_RE_LIGHT_N = re.compile(r"^LIGHT\s*\(?\s*(\d+)\s*\)$")
 _RE_STATUE = re.compile(r"^ON THIS STONE STATUE OF\s+(.+)$")
 _RE_STAT_KV = re.compile(
     r"^(INT|MGT|PER|END|SPD|ACY|LUC|LCK|LEVEL|LVL|SL|AGE|EXP|SP|HP|AC|GEMS|GOLD|FOOD|NUMBER|DAY|YEAR|FACE|COST)=\s*(.*)$"
@@ -208,7 +208,7 @@ _RE_BREATHES = re.compile(r"^(.+?)\s+BREATHES\s+(.+)$")
 _RE_AND_EFFECT = re.compile(r"^AND\s+(.+)$")
 _RE_RECEIVES_ITEM = re.compile(r"^(.+?)\s+RECEIVES\s+(.+)$")
 _RE_CHAR_FOUND_RES = re.compile(r"^(.+?)\s+FOUND\s+(\d+)\s+(GEMS|GOLD|FOOD)!?$")
-_RE_CHAR_FOUND_ITEM = re.compile(r"^(.+?)\s+FOUND\s+(.+)$")
+_RE_CHAR_FOUND_ITEM = re.compile(r"^([A-Z].{0,14}?)\s+FOUND\s+(.+)$")
 _RE_MARKET_SPECIAL = re.compile(r"^SPECIAL TODAY,\s*ALL YOU CAN EAT!\s*(\d+)\s+GP/EA$")
 _RE_CURSED_TO_ATK = re.compile(r"^\*\*\*\s*CURSED\s*-\s*(\d+)\s+TO ATTACKS$")
 _RE_BUFF_TO_ATK = re.compile(r"^(BLESS|SHIELD|POWER SHIELD|HEROISM)\s*\+\s*(\d+)\s+TO ATTACKS$")
@@ -226,7 +226,7 @@ _RE_SQUARES_PROMPT = re.compile(r"^# OF SQUARES \(0-9\):\s*(.*)$")
 _RE_EACH_SHARE = re.compile(r"^EACH SHARE IS WORTH\s+(\d+)\s+GOLD!?$")
 _RE_FOUND_RES = re.compile(r"^FOUND\s+(\d+)\s+(GEMS|GOLD|FOOD)!?$")
 _RE_NUM_RES = re.compile(r"^(\d+)\s+(GEMS|GOLD|FOOD|EXP)!$")
-_RE_EXP_PTS = re.compile(r"^(\d+)\s+EXPERIENCE POINTS\.?$")
+_RE_EXP_PTS = re.compile(r"^(\d+)\s+EXPERIENCE (?:POINTS?|PTS?)\.?$")
 _RE_GP_EA = re.compile(r"^(\d+)\s+GP/EA$")
 _RE_WELCOME_NAME = re.compile(r"^WELCOME:\s*(.+)$")
 _RE_GAINED_STAT = re.compile(r"^YOU GAINED\s+(\d+)\s+(HIT POINTS|SPELL POINTS|EXPERIENCE POINTS)!?$")
@@ -344,12 +344,23 @@ _STAT_KEY_KO = {
     "NUMBER": "번호", "DAY": "일", "YEAR": "년", "FACE": "방향", "COST": "비용",
 }
 _COND_KO = {
-    "GOOD": "정상", "DEAD": "사망", "STONE": "석화", "UNCONSCIOUS": "기절",
-    "PARALYZED": "마비", "POISONED": "중독", "DISEASED": "질병",
-    "SILENCED": "침묵", "BLINDED": "실명", "ASLEEP": "수면", "ERADICATED": "소멸",
-    "CURSED": "저주", "ENCASED": "봉인", "WEAKENED": "쇠약", "FRIGHTENED": "공포",
-    "SLEPT": "수면", "HELD": "속박", "MINDLESS": "혼란", "KILLED": "처치됨",
-    "DISINTEGRATED": "분해",
+    "GOOD": "정상", "FINE": "정상", "DEAD": "사망", "STONE": "석화", "STON": "석화",
+    "UNCONSCIOUS": "기절", "UNCON": "기절", "PARALYZED": "마비", "PARA": "마비",
+    "POISONED": "중독", "POIS": "중독", "DISEASED": "질병", "DISE": "질병",
+    "SILENCED": "침묵", "SILN": "침묵", "BLINDED": "실명", "ASLEEP": "수면",
+    "ASLP": "수면", "SLEEP": "수면", "ERADICATED": "소멸", "ERAD": "소멸",
+    "CURSED": "저주", "CURS": "저주", "ENCASED": "봉인", "ENCA": "봉인",
+    "WEAK": "쇠약", "WEAKENED": "쇠약", "AFRAID": "공포", "AFRD": "공포",
+    "FRIGHTENED": "공포", "SLEPT": "수면", "HELD": "속박", "MINDLESS": "혼란",
+    "MDLS": "혼란", "CONFUSED": "혼란", "INSANE": "광기", "HURT": "부상",
+    "AGED": "노화", "KILLED": "처치됨", "DISINTEGRATED": "분해",
+}
+_TOUCH_KO = {
+    "POISON": "독", "SLEEP": "수면", "DISEASE": "질병", "PARALYZE": "마비",
+    "PARALYSIS": "마비", "ACID": "산성", "STONE": "석화", "CURSE": "저주",
+    "DRAIN": "흡수", "AGE": "노화", "WEAK": "쇠약", "SILENCE": "침묵",
+    "FEAR": "공포", "CONFUSE": "혼란", "KILL": "즉사", "ERADICATE": "소멸",
+    "BREAK": "파괴", "STEAL": "절도", "NONE": "없음",
 }
 _ALIGN_KO = {"GOOD": "선", "NEUT": "중립", "NEUTRAL": "중립", "EVIL": "악"}
 _RACE_KO = {"HUMAN": "인간", "ELF": "엘프", "DWARF": "드워프", "GNOME": "노움", "H-ORC": "하프오크", "HALF-ORC": "하프오크"}
@@ -368,23 +379,37 @@ _RE_MM2_EXCH_STAT = re.compile(r"^EXCHANGE STAT \(([A-GX])\) WITH STAT \(A-G\)\?
 _RE_MM2_RANGE_PROMPT = re.compile(
     r"^(WHO WILL TRY|EXCHANGE|\*?EXCHANGE|WITH|DISMISS WHOM|WHO WILL BE CLEANSED|A SCALE!\s*WHO WILL STEP ON)\s*\(1\s*-\s*([1-8X])\)\??$"
 )
-_RE_MM2_ALPHA_PROMPT = re.compile(r"^(WHICH|ON WHICH)\s*\(A\s*-\s*([A-FX])\)\??$")
+_RE_MM2_ALPHA_PROMPT = re.compile(r"^(WHICH|ON WHICH|FIGHT WHICH|SHOOT WHICH)\s*\(A\s*-\s*([A-Z])\)\??$")
+_RE_MM2_N_MORE = re.compile(r"^(?:\+{1,3}\s*)?(\d+)\s+MORE$")
+_RE_MM2_NTH_BATTLE = re.compile(r"^(\d+)(?:ST|ND|RD|TH)\s+BATTLE\.?$")
 _RE_MM2_VALID_DRIVES = re.compile(r"^VALID DRIVES:\s*A\s*-\s*([A-Z])$")
 _RE_MM2_IS_COND = re.compile(
     r"^(.+?)\s+IS\s+(SILENCED|WEAKENED|FRIGHTENED|SLEPT|HELD|MINDLESS|ENCASED|KILLED|DISINTEGRATED)!?$"
 )
 _RE_MM2_RES_TAKES = re.compile(r"^(.+?)\s+RESISTED AND TAKES\s+(\d+)\s+PTS?\.?!?$" )
-_RE_MM2_TIMES_MISS = re.compile(r"^(\d+)\s+TIMES?\s+MISSED!?$")
-_RE_MM2_TIMES_HIT = re.compile(r"^(?:(\d+)\s+TIMES?\s+)?HIT(?:\s+(\d+)\s+TIMES?)?\s+FOR\s+(\d+)\s+PTS?\.?!?$" )
+_RE_MM2_TIMES_MISS = re.compile(r"^(\d+)\s+TIMES?\s+(?:AND\s+)?MISSED!?$")
+_RE_MM2_TIMES_HIT = re.compile(r"^(?:(\d+)\s+TIMES?\s+(?:AND\s+)?)?HIT(?:\s+(\d+)\s+TIMES?)?\s+FOR\s+(\d+)\s+PTS?\.?!?$" )
 _RE_MM2_HOLY_BONUS = re.compile(r"^HOLY BONUS\s*\+\s*(\d+)(?:\s+TO ATTACKS!?)?$")
 _RE_MM2_CURSED_ATK = re.compile(r"^CURSED\s*-\s*(\d+)(?:\s+TO ATTACKS!?)?$")
 _RE_MM2_PCT_STAT = re.compile(r"^(MAGIC|FORCES)\s+(\d+)%$")
-_RE_MM2_EACH_SURV_EXP = re.compile(r"^EACH SURVIVOR RECEIVES\s+(\d+)(\s+MORE)?\s+EXPERIENCE POINTS\.?!?$" )
-_RE_MM2_EACH_SHARE = re.compile(r"^EACH SHARE\s*=\s*(\d+)\s+(GOLD|GEMS)!?$")
-_RE_MM2_CONTENTS_TRAP = re.compile(r"^CONTENTS MAGICAL \(([YN])\),?\s*HAS TRAP \(([YN])\)$")
+_RE_MM2_EACH_SURV_EXP = re.compile(r"^EACH SURVIVOR RECEIVES\s+(\d+)(\s+MORE)?\s+EXPERIENCE (?:POINTS?|PTS?)\.?!?$" )
+_RE_MM2_EACH_SHARE = re.compile(
+    r"^EACH SHARE\s*=\s*(\d+)\s+(GOLD|GEMS)(?:\s*\+\s*(\d+)\s+(GOLD|GEMS))?!?$"
+)
+_RE_MM2_CONTENTS_TRAP = re.compile(r"^CONTENTS MAGICAL \((Y|N)(?:ES|O)?\),?\s*HAS TRAP \((Y|N)(?:ES|O)?\)$")
 _RE_MM2_YOU_FOUND_A = re.compile(r"^YOU HAVE FOUND A\s+(.+?)[.!]*$")
 _RE_MM2_ARENA_WIN = re.compile(r"^WINNER,\s*YOU RECEIVE\s+(\d+)\s+GOLD\.?!?$" )
-_RE_MM2_WORTHY_EXP = re.compile(r"^ALL WHO ARE WORTHY HAVE INCREASED THEIR EXPERIENCE BY\s+(\d+)\s+EXPERIENCE POINTS!?$")
+_RE_MM2_WORTHY_EXP = re.compile(r"^ALL WHO ARE WORTHY HAVE INCREASED THEIR EXPERIENCE BY\s+(\d+)(?:\s+EXPERIENCE POINTS)?[.!]?$")
+_MM2_BONUS_ELEMENTS = frozenset(("MAGIC", "FIRE", "ELECTRIC", "COLD", "ENERGY", "SLEEP", "POISON", "ACID"))
+# Quest-lord sentences end with a quested item or monster chosen at run time.
+_MM2_QUEST_RULES = tuple((re.compile(p), ko) for p, ko in (
+    (r"^YOUR PARTY HAS ALREADY BEEN QUESTED TO SEEK OUT THE ([^.!]{2,24})[.!]?$", "일행은 이미 임무를 받았습니다: {} 찾기"),
+    (r"^CONGRATULATIONS!\s+YOU HAVE COMPLETED MY QUEST FOR THE ([^.!]{2,24})[.!]?$", "축하합니다! 임무를 완수했습니다: {}"),
+    (r"^THE QUEST I HAVE DECIDED UPON FOR YOUR PARTY, IS TO SEEK THE ([^.!]{2,24})[.!]?$", "그대들 일행에게 맡길 임무는 다음을 찾는 것이오: {}"),
+    (r"^YOU HAVE DONE EVERYONE A GREAT SERVICE AND YOU SHALL BE REWARDED\.\s+(\d+)\s+EXPERIENCE POINTS!$",
+     "모두를 위해 큰 공을 세웠으니 보상을 내리겠소. 경험치 {} 획득!"),
+))
+_RE_MM2_FEEDING = re.compile(r"^A\)\s*FEEDING FRENZY \(ALL YOU CAN CARRY (\d+)\)$")
 _RE_MM2_NEED_GOLD = re.compile(r"^SORRY\s*-\s*YOU NEED\s+(\d+)\s+MORE GOLD\.?$")
 _RE_MM2_NEED_EXP = re.compile(r"^YOU NEED\s+(\d+)\s+MORE EXPERIENCE\.?$")
 _RE_MM2_TRAIN_LV = re.compile(r"^TRAIN FOR LEVEL\s+(\d+)$")
@@ -392,12 +417,13 @@ _RE_MM2_COST_GOLD = re.compile(r"^COST IN GOLD\s*=\s*(\d+|FREE)$")
 _RE_MM2_GAINED_HP = re.compile(r"^YOU GAINED\s+(\d+)\s+HIT POINTS(\s+AND NEW SPELLS)?!?$")
 _RE_MM2_TEMPLE_HEAL = re.compile(r"^(.+?)\s+(HAS BEEN HEALED|IS HEALTHY)\.?$")
 _RE_MM2_CTRL_TOGGLE = re.compile(r"^(1\)\s*SOUNDS|2\)\s*WALK BEEP)\s*/\s*(ON|OFF)$")
+_RE_MM2_SLASH_ONOFF = re.compile(r"^/\s*(ON|OFF)$")
 _RE_MM2_CTRL_DISP = re.compile(r"^3\)\s*DISPOSITION:\s*(.+)$")
 _RE_MM2_CTRL_DELAY = re.compile(r"^4\)\s*DELAY\s+(\d+)$")
 _RE_MM2_ID_KV = re.compile(r"^(IDENTIFY|CLASS RATING\(S\)|EQUIPABLE|USE ITEM)\s*-\s*(.+)$")
 _RE_MM2_ID_EQ = re.compile(r"^(CHARGES|ARMOR BONUS)\s*=\s*(.+)$")
-_RE_MM2_ID_DMG = re.compile(r"^DAMAGE\s*=\s*(\d+-\d+)$")
-_RE_MM2_ID_SPNUM = re.compile(r"^SPELL NUMBER\s+(\d+)$")
+_RE_MM2_ID_DMG = re.compile(r"^DAMAGE\s*=\s*(\d+-\d+(?:\+\d+)?)$")
+_RE_MM2_ID_SPNUM = re.compile(r"^SPELL NUMBER\s+((?:[CS]\s*)?\d+(?:-\d+)?)$")
 _RE_MM2_MON_PAREN = re.compile(r"^(UNDEAD|SPECIAL POWER|BONUS ON TOUCH|MAGIC RESISTANCE)\s*\(([^)]+)\)$")
 _RE_MM2_RES_LINE = re.compile(r"^(MAGIC|ENERGY|FIRE|SLEEP|ELECTRICITY|POISON|COLD|ACID)\s*-+\s*(\d+%?)?$")
 _RE_MM2_CAST_SPELL_LV = re.compile(r"^CAST SPELL LEVEL:\s*(\d+)$")
@@ -405,8 +431,38 @@ _RE_MM2_NUMBER_COLON = re.compile(r"^NUMBER:\s*(\d+)$")
 _RE_MM2_BATTLES_FULL = re.compile(r"^BATTLES:\s*(\d+)\s+WON\s*/\s*(\d+)\s+LOST\.?$")
 _RE_MM2_WON_SLASH = re.compile(r"^(\d+)\s+WON\s*/$")
 _RE_MM2_LOST_DOT = re.compile(r"^(\d+)\s+LOST\.?$")
-_RE_MM2_GUILD_SPELL = re.compile(r"^SPELL\s+([CS])\s*(\d+\s*-\s*\d+)?$")
+_RE_MM2_GUILD_SPELL = re.compile(r"^(?:([A-F]\)) ?)?SPELL\s+([CS])\s*(\d+\s*-\s*\d+)?( -{3}| \d+)?$")
 _RE_MM2_FINAL_SCORE = re.compile(r"^YOUR FINAL SCORE IS\s+(\d+)\.?$")
+_RE_MM2_DISK_DRIVE = re.compile(r"^D\s*-\s*DISK\s*(\d+)\s*-\s*DRIVE(?:\s+([A-Z]))?$")
+_RE_MM2_CHAR_HDR = re.compile(
+    r"^((?:[A-X1-8]\)\s*)?[^:]+?)\s*:\s*(M|F)\s+(GOOD|NEUT|EVIL)\s+"
+    r"(HUMAN|ELF|DWARF|GNOME|H-ORC|HALF-ORC)"
+    r"(?:\s+(KNIGHT|PALADIN|ARCHER|CLERIC|SORCERER|ROBBER|NINJA|BARBARIAN))?$"
+)
+_RE_MM2_THIEVERY = re.compile(r"^THIEVERY\s*=?\s*(\d+)%$")
+_RE_MM2_TOWN_HDR = re.compile(r"^\(([1-5])\s*-\s*([A-Z]+)\)$")
+_RE_MM2_CLS_LV = re.compile(r"^([KPACSRNB])/(\d{1,3})$")
+_RE_MM2_PATH = re.compile(r"^PATH:\s*(.+)$")
+_RE_MM2_NAME_INPUT = re.compile(r"^NAME:\s*(.+)$")
+_RE_MM2_WON_BATTLE = re.compile(r"^YOUR\s+PARTY\s+HAS\s+WON\s+ITS\s+(\d+)(?:ST|ND|RD|TH)\s+BATTLE\.?!?$")
+_RE_MM2_COORD_PROMPT = re.compile(r"^([XY])\s*\(\s*0\s*-\s*15\s*\)\s*\??$")
+_MM2_TOWN_KO = {
+    "MIDDLEGATE": "미들게이트",
+    "ATLANTIUM": "아틀란티움",
+    "TUNDARA": "툰다라",
+    "VULCANIA": "불카니아",
+    "SANSOBAR": "샌드소바",
+    "SANDSOBAR": "샌드소바",
+}
+_MM2_CLS_CHAR_KO = {
+    "K": "기사", "P": "성기사", "A": "궁수", "C": "성직자",
+    "S": "마법사", "R": "도적", "N": "닌자", "B": "야만인",
+}
+_MM2_CLS_ABBR_KO = {
+    "KNI": "기사", "PAL": "성기사", "ARC": "궁수", "CLE": "성직자",
+    "SOR": "마법사", "ROB": "도적", "NIN": "닌자", "BAR": "야만인",
+}
+_RE_MM2_INSERT_DISK = re.compile(r"^INSERT\s+DISK\s+(\d+)\s+IN\s+DRIVE\s+([A-Z])\s+AND\s+(?:PRESS|HIT)\s+ENTER\.?$")
 _RE_MM2_HOTKEY_TOK = re.compile(r"^[A-Z0-9]-[A-Z]+$")
 _RE_MM3_HITS_FOR = re.compile(r"^(.+?)\s+HITS\s+(.+?)\s+FOR\s+(\d+)\s+POINTS?(?:\s+OF\s+DAMAGE)?!?$")
 _RE_MM3_MISSES = re.compile(r"^(.+?)\s+MISSES!?$")
@@ -636,6 +692,8 @@ class DictionaryManager:
             val = m.group(2).strip()
             if k == "FACE" and val:
                 val = _DIR_KO.get(val, val)
+            elif k == "COST" and val.endswith("/DAY"):
+                val = val[:-4] + "/일"
             return f"{k_ko}={val}" if val else f"{k_ko}="
         m = _RE_SLOT_STAT_KV.match(norm)
         if m:
@@ -728,7 +786,7 @@ class DictionaryManager:
         if m:
             who = m.group(1).strip()
             item_en = m.group(2).strip()
-            item_ko = self.items.get(item_en)
+            item_ko = self._item_ko(item_en)
             if not who.endswith("YOU") and item_ko is not None:
                 return f"{who}: {item_ko} 발견!"
         m = _RE_MARKET_SPECIAL.match(norm)
@@ -957,11 +1015,14 @@ class DictionaryManager:
             actor = m.group(1).strip()
             actor_ko = self.monsters.get(actor, actor)
             return f"{actor_ko}: {m.group(2)} 피해!"
+        if norm.endswith(" CASTS AND INVOKES POWER!"):  # one of MM2's monster actions, not a spell name
+            actor = norm[:-len(" CASTS AND INVOKES POWER!")]
+            return f"{self.monsters.get(actor, actor)}: 힘을 불러냅니다!"
         m = _RE_CASTS_SPELL.match(norm)
         if m:
             actor = m.group(1).strip()
             actor_ko = self.monsters.get(actor, actor)
-            sp = (m.group(2) or "").strip()
+            sp = (m.group(2) or "").rstrip("!., ").strip()
             if not sp:
                 return f"{actor_ko}: 주문 시전:"
             sp_ko = _MON_SPELL_KO.get(sp) or self.spells_by_en.get(sp) or self.ui.get(sp) or sp
@@ -969,14 +1030,14 @@ class DictionaryManager:
         m = _RE_CASTS.match(norm)
         if m:
             actor = m.group(1).strip()
-            sp = m.group(2).strip()
+            sp = m.group(2).rstrip("!., ")
             actor_ko = self.monsters.get(actor, actor)
             sp_ko = _MON_SPELL_KO.get(sp) or self.spells_by_en.get(sp) or self.ui.get(sp) or sp
             return f"{actor_ko}: {sp_ko} 시전!"
         m = _RE_BREATHES.match(norm)
         if m:
             actor = m.group(1).strip()
-            el = m.group(2).strip()
+            el = m.group(2).rstrip("!., ")
             actor_ko = self.monsters.get(actor, actor)
             el_ko = _BREATH_KO.get(el, el)
             return f"{actor_ko}: {el_ko} 브레스!"
@@ -1005,7 +1066,7 @@ class DictionaryManager:
             if not v:
                 return f"{lbl}="
             v_ko = _CLASS_KO.get(v) or _RACE_KO.get(v) or _ALIGN_KO.get(v) or _SEX_KO.get(v) or v
-            return f"{lbl}={v_ko}"
+            return f"{lbl}= {v_ko}"
         m = _RE_MM2_CHAR_HIRE.match(norm)
         if m:
             return f"캐={m.group(1)} / 용={m.group(2)}"
@@ -1027,7 +1088,7 @@ class DictionaryManager:
             return f"{lbl} (1-{m.group(2)}){q}"
         m = _RE_MM2_ALPHA_PROMPT.match(norm)
         if m:
-            lbl = "선택" if m.group(1) == "WHICH" else "대상"
+            lbl = {"WHICH": "선택", "ON WHICH": "대상", "FIGHT WHICH": "공격 대상", "SHOOT WHICH": "사격 대상"}[m.group(1)]
             return f"{lbl} (A-{m.group(2)})?"
         m = _RE_MM2_VALID_DRIVES.match(norm)
         if m:
@@ -1060,14 +1121,17 @@ class DictionaryManager:
             return f"{lbl} {m.group(2)}%"
         m = _RE_MM2_EACH_SHARE.match(norm)
         if m:
-            return f"1인당 분배: {_GIVE_KO[m.group(2)]} {m.group(1)}"
+            out = f"1인당 분배: {_GIVE_KO[m.group(2)]} {m.group(1)}"
+            if m.group(3):
+                out += f" + {_GIVE_KO[m.group(4)]} {m.group(3)}"
+            return out
         m = _RE_MM2_CONTENTS_TRAP.match(norm)
         if m:
             return f"마법 ({m.group(1)}), 함정 ({m.group(2)})"
         m = _RE_MM2_YOU_FOUND_A.match(norm)
         if m:
             it_en = m.group(1).strip()
-            it_ko = self.items.get(it_en, it_en)
+            it_ko = self._item_ko(it_en) or it_en
             return f"발견: {it_ko}!"
         m = _RE_MM2_ARENA_WIN.match(norm)
         if m:
@@ -1075,6 +1139,14 @@ class DictionaryManager:
         m = _RE_MM2_WORTHY_EXP.match(norm)
         if m:
             return f"자격을 갖춘 모든 이의 경험치가 {m.group(1)} 증가했습니다!"
+        for rule, ko in _MM2_QUEST_RULES:
+            m = rule.match(norm)
+            if m:
+                name = m.group(1).strip()
+                return ko.format(self._item_ko(name) or self.monsters.get(name) or name)
+        m = _RE_MM2_FEEDING.match(norm)
+        if m:
+            return f"A) 실컷 먹기 (식량 {m.group(1)}까지)"
         m = _RE_MM2_NEED_GOLD.match(norm)
         if m:
             return f"죄송하지만 {m.group(1)} 골드가 더 필요합니다."
@@ -1100,6 +1172,9 @@ class DictionaryManager:
         if m:
             lbl = "1) 효과음" if m.group(1).startswith("1)") else "2) 이동음"
             return f"{lbl} / {'켜기' if m.group(2) == 'ON' else '끄기'}"
+        m = _RE_MM2_SLASH_ONOFF.match(norm)
+        if m:
+            return f"/ {'켜기' if m.group(1) == 'ON' else '끄기'}"
         m = _RE_MM2_CTRL_DISP.match(norm)
         if m:
             d_val = m.group(1).strip()
@@ -1133,7 +1208,11 @@ class DictionaryManager:
                 "MAGIC RESISTANCE": "마법 저항",
             }[m.group(1)]
             val = m.group(2).strip()
-            val_ko = {"Y": "있음", "N": "없음", "YES": "있음", "NO": "없음"}.get(val, self.ui.get(val, val))
+            val_ko = (
+                {"Y": "있음", "N": "없음", "YES": "있음", "NO": "없음"}.get(val)
+                or _TOUCH_KO.get(val)
+                or self.ui.get(val, val)
+            )
             return f"{lbl} ({val_ko})"
         m = _RE_MM2_RES_LINE.match(norm)
         if m:
@@ -1143,6 +1222,13 @@ class DictionaryManager:
             }[m.group(1)]
             tail = f" {m.group(2)}" if m.group(2) else ""
             return f"{lbl} 저항{tail}"
+        if self.game_id == "mm2":
+            cast = re.fullmatch(r"CAST SPELL LEVEL\s*[:=]\s*([1-9])\s*NUMBER\s*[:=]\s*(\d*)", norm)
+            if cast:
+                return f"시전 주문 레벨: {cast[1]}  번호: {cast[2]}".rstrip()
+            swap = re.fullmatch(r"EXCHANGE STAT \(([A-G])\) WITH STAT \( REROLL", norm)
+            if swap:
+                return f"능력치 ({swap[1]}) 교환 / 다시 굴리기"
         m = _RE_MM2_CAST_SPELL_LV.match(norm)
         if m:
             return f"시전 주문 레벨: {m.group(1)}"
@@ -1161,12 +1247,58 @@ class DictionaryManager:
         if self.game_id == "mm2":
             m = _RE_MM2_GUILD_SPELL.match(norm)
             if m:
-                school = "성직자" if m.group(1) == "C" else "마법사"
-                code = m.group(2).replace(" ", "") if m.group(2) else ""
-                return f"{school} 주문 {code}".strip()
+                # The spell number starts 12 columns after "D)", so the school stays the game's own letter.
+                code = m.group(3).replace(" ", "") if m.group(3) else ""
+                return " ".join(filter(None, (m.group(1), "주문", m.group(2), code, (m.group(4) or "").strip())))
         m = _RE_MM2_FINAL_SCORE.match(norm)
         if m:
             return f"최종 점수: {m.group(1)}"
+        m = _RE_MM2_DISK_DRIVE.match(norm)
+        if m:
+            drv = m.group(2)
+            return f"D - 디스크 {m.group(1)} - 드라이브 {drv}" if drv else f"D - 디스크 {m.group(1)} - 드라이브"
+        m = _RE_MM2_CHAR_HDR.match(norm)
+        if m:
+            sx = "남" if m.group(2) == "M" else "여"
+            al = _ALIGN_KO[m.group(3)]
+            rc = _RACE_KO[m.group(4)]
+            job = m.group(5)
+            return f"{m.group(1).strip()}: {sx} {al} {rc}" + (f" {_CLASS_KO[job]}" if job else "")
+        m = _RE_MM2_THIEVERY.match(norm)
+        if m:
+            return f"도적기술 {m.group(1)}%"
+        m = _RE_MM2_TOWN_HDR.match(norm)
+        if m and m.group(2) in _MM2_TOWN_KO:
+            return f"({m.group(1)}-{_MM2_TOWN_KO[m.group(2)]})"
+        m = _RE_MM2_CLS_LV.match(norm)
+        if m:
+            return f"{_MM2_CLS_CHAR_KO[m.group(1)]}/{m.group(2)}"
+        m = _RE_MM2_PATH.match(norm)
+        if m:
+            return f"경로: {m.group(1).strip()}"
+        m = _RE_MM2_NAME_INPUT.match(norm)
+        if m:
+            return f"이름: {m.group(1).strip()}"
+        m = _RE_MM2_N_MORE.match(norm)
+        if m:
+            return f"외 {m.group(1)}마리"
+        if self.game_id == "mm2":  # monsters past the 10th: "+11 Hunchbacks", or "Hunchbacks" under "+ 11 more"
+            m = re.fullmatch(r"(?:\+\s*(\d+)\s+)?(\S.*)", norm)
+            mon = m and (self.monsters.get(m[2]) or (m[2].endswith("S") and self.monsters.get(m[2][:-1])))
+            if mon:
+                return f"+{m[1]} {mon}" if m[1] else mon
+        m = _RE_MM2_NTH_BATTLE.match(norm)
+        if m:
+            return f"{m.group(1)}번째 전투"
+        m = _RE_MM2_WON_BATTLE.match(norm)
+        if m:
+            return f"일행이 {m.group(1)}번째 전투에서 승리했습니다!"
+        m = _RE_MM2_COORD_PROMPT.match(norm)
+        if m:
+            return f"{m.group(1)} 좌표 (0-15)?"
+        m = _RE_MM2_INSERT_DISK.match(norm)
+        if m:
+            return f"드라이브 {m.group(2)}에 디스크 {m.group(1)}을(를) 넣고 ENTER를 누르세요"
 
         # Multi-token single-space hotkey sequences (e.g. 'Options: A-Attack B-Bribe H-Hide R-Run')
         toks = norm.split()
@@ -1264,6 +1396,16 @@ class DictionaryManager:
 
         return _solve(norm, max_parts)
 
+    def _item_ko(self, name):
+        """Item name, with or without the bonus printed after it ('SILVER SHLD +1', 'MIGHT+5')."""
+        if name in self.items:
+            return self.items[name]
+        m = re.match(r"^(.*[A-Z)])\s*\+\s*(\d{1,3})$", name)
+        ko = m and (self.items.get(m.group(1)) or self.ui.get(m.group(1)))
+        if m and not ko and m.group(1) in _MM2_BONUS_ELEMENTS:
+            ko = self.lookup(m.group(1))
+        return f"{ko} +{m.group(2)}" if ko else None
+
     def lookup(self, text, ctx=None, *, combat=None):
         """Translate a single line or joined paragraph; return Korean string or None."""
         norm = normalize_text(text)
@@ -1272,6 +1414,14 @@ class DictionaryManager:
 
         if ctx == "spellbook" and norm in self.spells_by_en:
             return self.spells_by_en[norm]
+        if ctx == "roster" and norm in _MM2_CLS_ABBR_KO:
+            return _MM2_CLS_ABBR_KO[norm]
+        if ctx == "controls" and norm in ("ON", "ON/OFF"):
+            return "켜기" if norm == "ON" else "켜기/끄기"
+        if ctx == "quickref_cond":
+            parts = [p.strip() for p in norm.replace(",", " ").split() if p.strip()]
+            if parts and all(p in _COND_KO for p in parts):
+                return ",".join(_COND_KO[p] for p in parts)
 
         # 1. Context-specific short UI match
         if ctx and ctx in self.context:
@@ -1284,6 +1434,9 @@ class DictionaryManager:
             val = table.get(norm)
             if val is not None:
                 return val
+        val = self._item_ko(norm)
+        if val is not None:
+            return val
 
         # 3. Exact hashed sentence match + compact wrap-agnostic hash match
         val = self.hashed_exact.get(text_hash(norm))

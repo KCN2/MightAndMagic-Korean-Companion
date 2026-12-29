@@ -7,6 +7,8 @@ Hooks MM.EXE's INT 08h sequencer state (CS:0x1874..0x1879) and 10-track note tab
 import ctypes
 import math
 import struct
+import threading
+import time
 import uuid
 
 MM1_ANCHOR_TO_CS = -0x14349
@@ -15,6 +17,15 @@ MM1_SOUND_TABLE_LEN = 0x322
 MM1_SEQ_STATE_OFF = 0x1874  # <HHBB>: countdown, note_ptr, is_playing, volume_off
 MM1_PLAY_SOUND_OFF = 0x187A
 MM1_PLAY_SOUND_SIG = b"\xfa\x8b\xdc\x8b\x47\x02"
+
+MM2_TIMER_JUMP_SIG = b"\xe9\x94\x02\xe9\xce\x02"
+MM2_TIMER_ISR_OFF = 0x168
+MM2_TIMER_ISR_SIG = b"\xfb\x2e\x83\x3e\x10\x00\x00\x74\x01\xcf\x2e\xc7\x06\x10\x00\x01\x00\x2e\x80\x3e\x18\x00\x01\x75"
+MM2_TIMER_HZ = 1193182.0 / 1024.0  # PIT ch0 divisor 0x0400 programmed by TIMER.DRV (~1165.217 Hz)
+MM2_BEEP_SIG = b"\x55\x8b\xec\x56\x57\x83\x7e\x08\x00\x74\x17\x8b\x4e\x04"
+MM2_BEEP_CODE_OFF = 0x6A88
+MM2_SS_REL_LIN = 0x18220
+MM2_PLAY_SONG_RET_IP = 0x5848
 
 MIDI_INSTRUMENTS = [
     ("MIDI (하프시코드)", 6),
@@ -49,15 +60,41 @@ except Exception:
     _winmm = None
 
 
+def hz_to_midi(hz):
+    """Convert frequency in Hz to clamped MIDI note 24..108, or None."""
+    if not hz or hz <= 0:
+        return None
+    midi = int(round(69.0 + 12.0 * math.log2(float(hz) / 440.0)))
+    return max(24, min(108, midi))
+
+
 def pit_divisor_to_midi(div):
     """Convert 8253 PIT divisor (1193182 / div Hz) to clamped MIDI note 24..108, or None."""
     if not div or div <= 0:
         return None
-    hz = 1193182.0 / float(div)
-    if hz <= 0:
-        return None
-    midi = int(round(69.0 + 12.0 * math.log2(hz / 440.0)))
-    return max(24, min(108, midi))
+    return hz_to_midi(1193182.0 / float(div))
+
+
+def parse_mm2_timer_song(drv_bytes):
+    """Parse TIMER.DRV (0x000..0x168) -> (title_score[(midi, ticks)], valid_freqs_set, valid_durs_set)."""
+    if not drv_bytes or len(drv_bytes) < 0x168:
+        return [], set(), set()
+    durs = struct.unpack_from("<16H", drv_bytes, 0x20)
+    freqs = struct.unpack_from("<48H", drv_bytes, 0x40)
+    title_score = []
+    p = 0
+    while 0xA0 + p + 1 < len(drv_bytes):
+        nb = drv_bytes[0xA0 + p]
+        if nb == 0xFF:
+            break
+        di = drv_bytes[0xA0 + p + 1]
+        idx = nb - 0x28
+        if 0 <= idx < len(freqs) and 0 <= di < len(durs):
+            midi = hz_to_midi(freqs[idx])
+            if midi is not None:
+                title_score.append((midi, durs[di]))
+        p += 2
+    return title_score, set(freqs), set(durs)
 
 
 def parse_mm1_sound_table(table_bytes):
@@ -85,6 +122,7 @@ class MM1MidiPlayer:
     """Real-time Windows General MIDI player driven by MM.EXE's INT 08h sequencer state."""
 
     def __init__(self):
+        self._lock = threading.Lock()
         self._hmidi = None
         self._mode = "MIDI (하프시코드)"
         self._program = 6
@@ -94,9 +132,62 @@ class MM1MidiPlayer:
         self._notes_by_off = {}
         self._last_ptr = None
         self._last_countdown = None
+        self._mm2_attached_anchor = None
+        self._mm2_timer_base = None
+        self._mm2_sfx_addr = None
+        self._mm2_ss_lin = None
+        self._mm2_title_score = []
+        self._mm2_title_starts = []
+        self._mm2_valid_freqs = set()
+        self._mm2_valid_durs = set()
+        self._mm2_seq_active = False
+        self._mm2_seq_done = False
+        self._mm2_seq_t0 = 0.0
+        self._mm2_seq_idx = 0
+        self._mm2_seq_note_on = False
+        self._mm2_sfx_active = False
+        self._mm2_last_sfx_hz = None
+        self._mm2_last_sfx_cd = None
         self._active_note = None
         self._preview_jobs = []
         self._preview_root = None
+        self._target = (None, None, None)  # (game_id, hook, anchor)
+        self._stop_evt = threading.Event()
+        self._thread = None
+
+    def set_target(self, game_id, hook, anchor):
+        """Atomically publish active game/hook/anchor for the dedicated MIDI polling thread."""
+        self._target = (game_id, hook, anchor)
+
+    def start_background_poller(self):
+        """Start a dedicated 2ms high-precision daemon thread so Tk UI work never jitters MIDI rhythm."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        t = threading.Thread(target=self._poll_loop, name="MM-MIDI-Poller", daemon=True)
+        self._thread = t
+        t.start()
+
+    def _poll_loop(self):
+        while not self._stop_evt.is_set():
+            game_id, hook, anchor = self._target
+            if self.is_midi_mode and hook is not None and anchor is not None and game_id in ("mm1", "mm2"):
+                try:
+                    if hook.is_alive():
+                        if game_id == "mm1":
+                            self.poll(hook, anchor)
+                        else:
+                            self.poll_mm2(hook, anchor)
+                        time.sleep(0.002)
+                        continue
+                except Exception:
+                    pass
+                self.stop_note()
+                time.sleep(0.02)
+            else:
+                if self._active_note is not None:
+                    self.stop_note()
+                time.sleep(0.025)
 
     @property
     def is_midi_mode(self):
@@ -115,29 +206,37 @@ class MM1MidiPlayer:
         return True
 
     def set_mode(self, mode_label):
-        self._mode = mode_label
-        self._program = MIDI_PROGRAM_MAP.get(mode_label, None)
-        self.stop_note()
-        if self._program is None:
-            self._close_device()
-            return
-        if self._ensure_open() and _winmm is not None:
-            _winmm.midiOutShortMsg(self._hmidi, 0xC0 | ((self._program & 0x7F) << 8))
+        with self._lock:
+            self._mode = mode_label
+            self._program = MIDI_PROGRAM_MAP.get(mode_label, None)
+            self._stop_note_locked()
+            if self._program is None:
+                self._close_device_locked()
+                return
+            if self._ensure_open() and _winmm is not None:
+                _winmm.midiOutShortMsg(self._hmidi, 0xC0 | ((self._program & 0x7F) << 8))
 
     def _note_on(self, note, velocity=82):
-        if note is None or not self._ensure_open() or _winmm is None:
+        if note is None:
             return
-        if self._active_note is not None:
-            self.stop_note()
-        msg = 0x90 | ((note & 0x7F) << 8) | ((velocity & 0x7F) << 16)
-        _winmm.midiOutShortMsg(self._hmidi, msg)
-        self._active_note = note
+        with self._lock:
+            if not self._ensure_open() or _winmm is None:
+                return
+            if self._active_note is not None:
+                self._stop_note_locked()
+            msg = 0x90 | ((note & 0x7F) << 8) | ((velocity & 0x7F) << 16)
+            _winmm.midiOutShortMsg(self._hmidi, msg)
+            self._active_note = note
 
-    def stop_note(self):
+    def _stop_note_locked(self):
         if self._active_note is not None and self._hmidi is not None and _winmm is not None:
             msg = 0x80 | ((self._active_note & 0x7F) << 8)
             _winmm.midiOutShortMsg(self._hmidi, msg)
         self._active_note = None
+
+    def stop_note(self):
+        with self._lock:
+            self._stop_note_locked()
 
     def _cancel_preview(self):
         if self._preview_root is not None:
@@ -216,7 +315,176 @@ class MM1MidiPlayer:
             self._last_ptr = note_ptr
         self._last_countdown = countdown
 
-    def _close_device(self):
+    def attach_mm2(self, hook, anchor):
+        if not hook or anchor is None:
+            return False
+        if self._mm2_attached_anchor == anchor and self._mm2_timer_base is not None:
+            sig = hook.read_bytes(self._mm2_timer_base, len(MM2_TIMER_JUMP_SIG))
+            if sig == MM2_TIMER_JUMP_SIG:
+                return True
+        ram = hook.read_bytes(0, 0xA0000)
+        if not ram or len(ram) < 0x30000:
+            return False
+        isr_idx = ram.find(MM2_TIMER_ISR_SIG)
+        if isr_idx < MM2_TIMER_ISR_OFF:
+            return False
+        tbase = isr_idx - MM2_TIMER_ISR_OFF
+        if ram[tbase : tbase + len(MM2_TIMER_JUMP_SIG)] != MM2_TIMER_JUMP_SIG:
+            return False
+        title_score, valid_freqs, valid_durs = parse_mm2_timer_song(ram[tbase : tbase + 0x168])
+        if not title_score:
+            return False
+        starts = [0.0]
+        acc = 0.0
+        for _midi, ticks in title_score:
+            acc += ticks / MM2_TIMER_HZ
+            starts.append(acc)
+        ptr6, seg6 = struct.unpack_from("<HH", ram, tbase + 6)
+        sfx_addr = (seg6 * 16 + ptr6) if seg6 else None
+        ss_lin = None
+        beep_idx = ram.find(MM2_BEEP_SIG)
+        if beep_idx >= MM2_BEEP_CODE_OFF:
+            ss_lin = (beep_idx - MM2_BEEP_CODE_OFF) + MM2_SS_REL_LIN
+        self._mm2_attached_anchor = anchor
+        self._mm2_timer_base = tbase
+        self._mm2_sfx_addr = sfx_addr
+        self._mm2_ss_lin = ss_lin
+        self._mm2_title_score = title_score
+        self._mm2_title_starts = starts
+        self._mm2_valid_freqs = valid_freqs
+        self._mm2_valid_durs = valid_durs
+        self._mm2_seq_active = False
+        self._mm2_seq_done = False
+        self._mm2_seq_t0 = 0.0
+        self._mm2_seq_idx = 0
+        self._mm2_seq_note_on = False
+        self._mm2_sfx_active = False
+        self._mm2_last_sfx_hz = None
+        self._mm2_last_sfx_cd = None
+        return True
+
+    def poll_mm2(self, hook, anchor, now_fn=time.perf_counter):
+        if not self.is_midi_mode or not hook or anchor is None:
+            if self._mm2_seq_active:
+                self.stop_note()
+                self._mm2_seq_active = False
+                self._mm2_seq_note_on = False
+            return
+        if not self.attach_mm2(hook, anchor):
+            return
+
+        # 1. Title music: drive the exact 99-note TIMER.DRV score on the host quartz clock
+        #    so DOSBox emulation bursts never distort the 16-bar 4/4 march rhythm.
+        raw = hook.read_bytes(self._mm2_timer_base + 0x1A, 6)
+        if raw and len(raw) == 6:
+            countdown, note_ptr, state = struct.unpack("<HHH", raw)
+            if state == 1:
+                now = now_fn()
+                if not self._mm2_seq_active:
+                    if not self._mm2_seq_done and note_ptr >= 2 and (note_ptr & 1) == 0:
+                        idx = min(len(self._mm2_title_score) - 1, (note_ptr - 2) // 2)
+                        midi, cur_ticks = self._mm2_title_score[idx]
+                        elapsed_in_note = max(0.0, min(cur_ticks, cur_ticks - countdown)) / MM2_TIMER_HZ
+                        self._mm2_seq_t0 = now - (self._mm2_title_starts[idx] + elapsed_in_note)
+                        self._mm2_seq_idx = idx
+                        self._mm2_seq_active = True
+                        self._note_on(midi, 82)
+                        self._mm2_seq_note_on = True
+                    return
+
+                elapsed = now - self._mm2_seq_t0
+                idx = self._mm2_seq_idx
+                n_notes = len(self._mm2_title_score)
+                if idx >= n_notes:
+                    self.stop_note()
+                    self._mm2_seq_active = False
+                    self._mm2_seq_note_on = False
+                    self._mm2_seq_done = True
+                    return
+
+                n_start = self._mm2_title_starts[idx]
+                n_end = self._mm2_title_starts[idx + 1]
+                n_dur = n_end - n_start
+                gate_end = n_end - min(0.032, n_dur * 0.18)
+
+                if elapsed >= n_end:
+                    while idx < n_notes and elapsed >= self._mm2_title_starts[idx + 1]:
+                        idx += 1
+                    self._mm2_seq_idx = idx
+                    if idx >= n_notes:
+                        self.stop_note()
+                        self._mm2_seq_active = False
+                        self._mm2_seq_note_on = False
+                        self._mm2_seq_done = True
+                        return
+                    self._note_on(self._mm2_title_score[idx][0], 82)
+                    self._mm2_seq_note_on = True
+                elif elapsed >= gate_end and self._mm2_seq_note_on:
+                    self.stop_note()
+                    self._mm2_seq_note_on = False
+                return
+
+            if self._mm2_seq_active:
+                self.stop_note()
+                self._mm2_seq_active = False
+                self._mm2_seq_note_on = False
+            self._mm2_seq_done = False
+
+        # 2. In-game 10 songs & SFX via MM2.EXE play_song() -> beep(freq, dur, 1)
+        if self._mm2_sfx_addr is None or self._mm2_ss_lin is None:
+            return
+        cd_raw = hook.read_bytes(self._mm2_sfx_addr, 2)
+        if not cd_raw or len(cd_raw) < 2:
+            return
+        sfx_cd = struct.unpack("<H", cd_raw)[0]
+        if sfx_cd == 0:
+            if self._mm2_sfx_active:
+                self.stop_note()
+                self._mm2_sfx_active = False
+                self._mm2_last_sfx_hz = None
+                self._mm2_last_sfx_cd = None
+            return
+
+        stk = hook.read_bytes(self._mm2_ss_lin + 0x400, 0x400)
+        if not stk or len(stk) < 8:
+            return
+        ret_pat = struct.pack("<H", MM2_PLAY_SONG_RET_IP)
+        pos = 0
+        found_hz = None
+        while True:
+            idx = stk.find(ret_pat, pos)
+            if idx < 0 or idx + 8 > len(stk):
+                break
+            _, freq_hz, dur_ticks, enabled = struct.unpack_from("<HHHH", stk, idx)
+            if (
+                enabled == 1
+                and freq_hz in self._mm2_valid_freqs
+                and dur_ticks in self._mm2_valid_durs
+                and sfx_cd <= dur_ticks
+            ):
+                found_hz = freq_hz
+                break
+            pos = idx + 2
+
+        if found_hz is not None:
+            if (
+                not self._mm2_sfx_active
+                or found_hz != self._mm2_last_sfx_hz
+                or (self._mm2_last_sfx_cd is not None and sfx_cd > self._mm2_last_sfx_cd)
+            ):
+                midi = hz_to_midi(found_hz)
+                if midi is not None:
+                    self._note_on(midi, 82)
+                self._mm2_sfx_active = True
+                self._mm2_last_sfx_hz = found_hz
+            self._mm2_last_sfx_cd = sfx_cd
+        elif self._mm2_sfx_active:
+            self.stop_note()
+            self._mm2_sfx_active = False
+            self._mm2_last_sfx_hz = None
+            self._mm2_last_sfx_cd = None
+
+    def _close_device_locked(self):
         if self._hmidi is not None and _winmm is not None:
             try:
                 _winmm.midiOutReset(self._hmidi)
@@ -226,7 +494,16 @@ class MM1MidiPlayer:
         self._hmidi = None
         self._active_note = None
 
+    def _close_device(self):
+        with self._lock:
+            self._close_device_locked()
+
     def close(self):
+        self._stop_evt.set()
+        self._target = (None, None, None)
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=0.3)
+        self._thread = None
         self._cancel_preview()
         self.stop_note()
         self._close_device()
