@@ -40,6 +40,7 @@ from mm1_state import (
     character_quest_log,
     map_quest_log,
     party_item_ids,
+    visible_quest_sections,
     compute_visible_tiles,
     decode_cell_walls,
     decode_wall_byte,
@@ -59,6 +60,7 @@ from mm2_state import (
     format_mm2_item_special,
     is_mm2_char_incapacitated,
     load_mm2_map_icons,
+    mm2_item_blocked,
     read_mm2_items,
     read_mm2_mapdata,
     spell_school_for_mm2_class,
@@ -269,6 +271,7 @@ class MMCompanionApp:
         self.quest_nb = None
         self.quest_texts = []
         self.quest_message = None
+        self._quest_views, self._quest_tab = {}, None  # by character name: the line at the top, and the open tab
         self._latest_snap = None
 
         # Overlay windows
@@ -298,6 +301,7 @@ class MMCompanionApp:
         self._fk_prev = {}
         self._incap_slots = frozenset()
         self._incap_names = frozenset()
+        self._item_marks = (None, frozenset())
         self._latest_party = []
         self._active_char = None
         self._last_active_char_key = None
@@ -544,7 +548,7 @@ class MMCompanionApp:
 
         # Party box
         self.party_txt = tk.Text(
-            sf, width=48, height=6, bg=BG_DARK, fg=FG_TEXT, font=(self.font_family, 9),
+            sf, width=48, height=8, bg=BG_DARK, fg=FG_TEXT, font=(self.font_family, 9),
             relief="flat", state="disabled", wrap="none"
         )
         self.party_txt.tag_configure("incap", foreground="#808080")
@@ -553,16 +557,19 @@ class MMCompanionApp:
         # Feature buttons
         bf = tk.LabelFrame(top, text="보조 도구", fg=FG_MUTED, bg=BG_PANEL, padx=self._s(8), pady=self._s(6))
         bf.pack(fill="x", pady=self._s(4))
-        for text, cmd in [
-            ("지도 (F1)", self.toggle_map),
-            ("주문 보기 (F2)", self.toggle_spells),
-            ("아이템 도감 (F3)", self.toggle_items),
-            ("퀘스트 로그 (F4)", self.toggle_quests),
-        ]:
+        row = tk.Frame(bf, bg=BG_PANEL)
+        row.pack(fill="x")
+        for col, (text, cmd) in enumerate([
+            ("지도(F1)", self.toggle_map),
+            ("주문(F2)", self.toggle_spells),
+            ("아이템(F3)", self.toggle_items),
+            ("퀘스트(F4)", self.toggle_quests),
+        ]):
+            row.columnconfigure(col, weight=1, uniform="tool")
             tk.Button(
-                bf, text=text, command=cmd, bg="#2C3344", fg=FG_TEXT,
+                row, text=text, command=cmd, bg="#2C3344", fg=FG_TEXT,
                 relief="flat", pady=self._s(4)
-            ).pack(fill="x", pady=self._s(2))
+            ).grid(row=0, column=col, sticky="ew", padx=self._s(2))
 
         if not RELEASE:
             tk.Button(
@@ -850,7 +857,7 @@ class MMCompanionApp:
         self.status_lbl.config(text=f"연결됨: {self.active_game.upper()} ({mode}{extra})", fg="#68D391")
         self.loc_lbl.config(text=f"{mname}  ({snap['x']}, {snap['y']}) {f_lbl}")
 
-        self.party_txt.config(state="normal", height=max(6, min(8, len(snap["party"]) or 6)))
+        self.party_txt.config(state="normal")
         self.party_txt.delete("1.0", "end")
         incap_slots = set()
         incap_names = set()
@@ -1447,7 +1454,8 @@ class MMCompanionApp:
                 self.vram_mode = mode
             if grid:
                 party_names = tuple(ch.get("name") for ch in self._latest_party)
-                fast_key = (id(raw_buf), self._incap_slots, self._incap_names, party_names)
+                marks = self._mm2_item_marks()
+                fast_key = (id(raw_buf), self._incap_slots, self._incap_names, party_names, marks)
                 if fast_key == self._last_tick_fast_key and self._last_frame_sig is not None:
                     if self._pending_untrans_reveal:
                         now = time.monotonic()
@@ -1465,7 +1473,7 @@ class MMCompanionApp:
                     grid_sig = tuple((r["px_x"], r["px_y"], r["text"]) for r in grid)
                 else:
                     grid_sig = "\n".join(grid)
-                sig = hash((grid_sig, inv_sig, self._incap_slots, self._incap_names, party_names))
+                sig = hash((grid_sig, inv_sig, self._incap_slots, self._incap_names, party_names, marks))
                 self._last_tick_fast_key = fast_key
                 if sig != self._last_frame_sig:
                     self._last_frame_sig = sig
@@ -1473,6 +1481,7 @@ class MMCompanionApp:
                     portrait = self.extractor.get_combat_portrait(grid)
                     self.extractor.party_names = frozenset(
                         " ".join(n.split()).upper() for n in party_names if n)
+                    self.extractor.item_alignments = marks
                     directives = self.extractor.extract_directives(
                         grid, colors,
                         incap_slots=self._incap_slots,
@@ -1519,6 +1528,18 @@ class MMCompanionApp:
                 self._refresh_spell_castability()
 
         self.root.after(_OV_TICK_MS, self._tick_overlay)
+
+    def _mm2_item_marks(self):
+        """The snapshot's item alignments keyed by the item name the game prints."""
+        raw = (self._latest_snap or {}).get("item_alignments") if self.active_game == "mm2" else None
+        if not raw or not self.items:
+            return frozenset()
+        if raw != self._item_marks[0]:
+            self._item_marks = (raw, frozenset(
+                (who, slot, self.items[iid]["name_en"].upper(), bonus, mark,
+                 mm2_item_blocked(self.items[iid], class_id, fits))
+                for who, slot, iid, bonus, mark, class_id, fits in raw if iid < len(self.items)))
+        return self._item_marks[1]
 
     def _render_dialogue(self, directive, font, w, ch, y):
         c = self.ov_canvas
@@ -1599,6 +1620,7 @@ class MMCompanionApp:
         # so both the original English glyphs and wider/centered Korean text are cleanly backed.
         plaque_boxes = {}
         pad_y_bot = max(3, int(round(ch * 0.06)))
+        pad_x_r = max(4, int(round(cw * 0.15)))
         for idx_g, (d, d_font, rows, x0, y0, x1, y1) in enumerate(geom):
             if not (d.get("on_graphic") and d.get("text")):
                 continue
@@ -1649,10 +1671,11 @@ class MMCompanionApp:
                 c.create_rectangle(px0, py0, px1, py1, fill="#0B0F19", outline="")
                 continue
             if d["fg"] != "#111827":
-                rx0 = max(0, int(x0) - 2)
+                rx0 = max(0, int(x0))
                 ry0 = max(0, int(y0) - 2)
-                # DOSBox scaling bleeds edge pixels (e.g. '%') just past the cell.
-                rx1 = min(w, int(math.ceil(x1 + max(2, cw / 12))) + 1)
+                # DOSBox scaling bleeds edge pixels (e.g. '%') past the cell right edge;
+                # keep rx0 exact so checkmarks in col 1 / col 20 touching '1)' / '2)' are untouched.
+                rx1 = min(w, int(math.ceil(x1)) + pad_x_r)
                 ry1 = min(h, int(math.ceil(y1)) + pad_y_bot)
                 sides = d.get("frame_sides", "")
                 if "l" in sides:
@@ -2880,7 +2903,7 @@ class MMCompanionApp:
 
     def _on_quest_filter_change(self):
         self._save_settings()
-        self.quest_message = None
+        self.quest_message = [(title, None) for title, _ in self.quest_message or []] or None
         self._refresh_quests(self._latest_snap)
 
     def _configure_quest_tags(self, text):
@@ -2917,8 +2940,29 @@ class MMCompanionApp:
             lmargin1=self._s(16), lmargin2=self._s(16), spacing3=self._s(3),
         )
 
-    def _render_quest_text(self, text, content):
-        y0 = text.yview()[0]
+    @staticmethod
+    def _quest_view(text):
+        """What a quest page shows: its lines and the index at the top edge."""
+        return text.get("1.0", "end-1c").split("\n"), *map(int, text.index("@0,0").split("."))
+
+    @staticmethod
+    def _restore_quest_view(text, view):
+        """Put the same line back at the top; if it changed or left the list, the first line below it that remains."""
+        old, line, char = view
+        if (line, char) == (1, 0):
+            return
+        new = text.get("1.0", "end-1c").split("\n")
+        for i in range(line - 1, len(old)):
+            same = [n for n, s in enumerate(new) if s == old[i]] if old[i] else []
+            if same:
+                near = min(same, key=lambda n: abs(n - i)) - (i - line + 1)
+                line = max(0, near) + 1
+                break
+        # By index, not by fraction: the height of freshly inserted wrapped lines is not known yet.
+        text.yview(f"{line}.{char}")
+
+    def _render_quest_text(self, text, content, view=None):
+        view = view or self._quest_view(text)
         text.configure(state="normal")
         text.delete("1.0", "end")
         if isinstance(content, str):
@@ -2944,8 +2988,7 @@ class MMCompanionApp:
                     text.insert("end", f"  {item['name']}\n", name_tag)
                     text.insert("end", f"{item['detail']}\n", det_tag)
         text.configure(state="disabled")
-        if y0 > 0:
-            text.yview_moveto(y0)
+        self._restore_quest_view(text, view)
 
     def _refresh_quests(self, snap):
         if not snap:
@@ -2970,10 +3013,18 @@ class MMCompanionApp:
                     (f"{i}. {m['name']}", build_quest_sections(m, snap, owned, show_all=show_all))
                     for i, m in enumerate(snap["party"], 1)
                 ]
+            tabs = [
+                (title, visible_quest_sections(secs, show_all) or "표시할 퀘스트가 없습니다. '전체 보기'를 켜면 모두 표시됩니다.")
+                for title, secs in tabs
+            ]
         if tabs == self.quest_message:
             return
         if [t[0] for t in tabs] != [t[0] for t in self.quest_message or []]:
-            current = self.quest_nb.index("current") if self.quest_texts else 0
+            if self.quest_texts:  # kept by character name, also while the party cannot be read for a moment
+                names = [t[0].split(". ", 1)[-1] for t in self.quest_message]
+                self._quest_views.update(zip(names, map(self._quest_view, self.quest_texts)))
+                if len(names) > 1 or names[0] not in ("대기", "파티 없음"):
+                    self._quest_tab = names[self.quest_nb.index("current")]
             for tab in self.quest_nb.tabs():
                 self.quest_nb.forget(tab)
             self.quest_texts = []
@@ -2991,7 +3042,12 @@ class MMCompanionApp:
                 text.pack(fill="both", expand=True)
                 self.quest_nb.add(frame, text=title)
                 self.quest_texts.append(text)
-            self.quest_nb.select(min(current, len(tabs) - 1))
+            names = [t[0].split(". ", 1)[-1] for t in tabs]
+            self.quest_nb.select(names.index(self._quest_tab) if self._quest_tab in names else 0)
+            for text, name, (_, body) in zip(self.quest_texts, names, tabs):
+                self._render_quest_text(text, body, self._quest_views.get(name))
+            self.quest_message = tabs
+            return
         prev_map = {t[0]: t[1] for t in (self.quest_message or [])}
         for text, (title, body) in zip(self.quest_texts, tabs):
             if prev_map.get(title) != body or not text.get("1.0", "end-1c"):

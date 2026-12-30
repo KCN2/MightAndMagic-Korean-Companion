@@ -22,10 +22,10 @@ MM2_TIMER_JUMP_SIG = b"\xe9\x94\x02\xe9\xce\x02"
 MM2_TIMER_ISR_OFF = 0x168
 MM2_TIMER_ISR_SIG = b"\xfb\x2e\x83\x3e\x10\x00\x00\x74\x01\xcf\x2e\xc7\x06\x10\x00\x01\x00\x2e\x80\x3e\x18\x00\x01\x75"
 MM2_TIMER_HZ = 1193182.0 / 1024.0  # PIT ch0 divisor 0x0400 programmed by TIMER.DRV (~1165.217 Hz)
-MM2_BEEP_SIG = b"\x55\x8b\xec\x56\x57\x83\x7e\x08\x00\x74\x17\x8b\x4e\x04"
-MM2_BEEP_CODE_OFF = 0x6A88
-MM2_SS_REL_LIN = 0x18220
+MM2_STACK_OFF, MM2_STACK_LEN = 0xA9CE, 0x800  # C startup (MM2.EXE CS:0040) moves the stack into DS
 MM2_PLAY_SONG_RET_IP = 0x5848
+MM2_SHORT_SFX_TICKS = 62  # walk beep 13 ms, bump 27 ms, song 9 up to 53 ms; the shortest melody note is 107 ms
+MM2_SHORT_SFX_HOLD = 0.12  # a MIDI flute needs about this long to reach full volume
 
 MIDI_INSTRUMENTS = [
     ("MIDI (하프시코드)", 6),
@@ -148,6 +148,7 @@ class MM1MidiPlayer:
         self._mm2_sfx_active = False
         self._mm2_last_sfx_hz = None
         self._mm2_last_sfx_cd = None
+        self._mm2_sfx_hold_until = None  # when to release the sounding effect; None: nothing sounds
         self._active_note = None
         self._preview_jobs = []
         self._preview_root = None
@@ -341,10 +342,7 @@ class MM1MidiPlayer:
             starts.append(acc)
         ptr6, seg6 = struct.unpack_from("<HH", ram, tbase + 6)
         sfx_addr = (seg6 * 16 + ptr6) if seg6 else None
-        ss_lin = None
-        beep_idx = ram.find(MM2_BEEP_SIG)
-        if beep_idx >= MM2_BEEP_CODE_OFF:
-            ss_lin = (beep_idx - MM2_BEEP_CODE_OFF) + MM2_SS_REL_LIN
+        ss_lin = seg6 * 16 if seg6 else None
         self._mm2_attached_anchor = anchor
         self._mm2_timer_base = tbase
         self._mm2_sfx_addr = sfx_addr
@@ -362,6 +360,14 @@ class MM1MidiPlayer:
         self._mm2_last_sfx_hz = None
         self._mm2_last_sfx_cd = None
         return True
+
+    def _end_mm2_sfx(self, now):
+        self._mm2_sfx_active = False
+        self._mm2_last_sfx_hz = None
+        self._mm2_last_sfx_cd = None
+        if self._mm2_sfx_hold_until is not None and now >= self._mm2_sfx_hold_until:
+            self._mm2_sfx_hold_until = None
+            self.stop_note()
 
     def poll_mm2(self, hook, anchor, now_fn=time.perf_counter):
         if not self.is_midi_mode or not hook or anchor is None:
@@ -438,14 +444,10 @@ class MM1MidiPlayer:
             return
         sfx_cd = struct.unpack("<H", cd_raw)[0]
         if sfx_cd == 0:
-            if self._mm2_sfx_active:
-                self.stop_note()
-                self._mm2_sfx_active = False
-                self._mm2_last_sfx_hz = None
-                self._mm2_last_sfx_cd = None
+            self._end_mm2_sfx(now_fn())
             return
 
-        stk = hook.read_bytes(self._mm2_ss_lin + 0x400, 0x400)
+        stk = hook.read_bytes(self._mm2_ss_lin + MM2_STACK_OFF, MM2_STACK_LEN)
         if not stk or len(stk) < 8:
             return
         ret_pat = struct.pack("<H", MM2_PLAY_SONG_RET_IP)
@@ -463,26 +465,28 @@ class MM1MidiPlayer:
                 and sfx_cd <= dur_ticks
             ):
                 found_hz = freq_hz
+                short = dur_ticks <= MM2_SHORT_SFX_TICKS
                 break
             pos = idx + 2
 
-        if found_hz is not None:
+        # delay() uses the same counter: a frame left over from an earlier beep must not sound when that runs low.
+        started = not self._mm2_last_sfx_cd or sfx_cd > self._mm2_last_sfx_cd
+        if found_hz is not None and (self._mm2_sfx_active or started):
             if (
                 not self._mm2_sfx_active
                 or found_hz != self._mm2_last_sfx_hz
-                or (self._mm2_last_sfx_cd is not None and sfx_cd > self._mm2_last_sfx_cd)
+                or started
             ):
                 midi = hz_to_midi(found_hz)
                 if midi is not None:
-                    self._note_on(midi, 82)
+                    # A 13 ms 65 Hz click is audible on the PC speaker but not as a MIDI note.
+                    self._note_on(midi + 24 if short and midi < 60 else midi, 82)
+                self._mm2_sfx_hold_until = now_fn() + MM2_SHORT_SFX_HOLD if short else 0.0
                 self._mm2_sfx_active = True
                 self._mm2_last_sfx_hz = found_hz
-            self._mm2_last_sfx_cd = sfx_cd
-        elif self._mm2_sfx_active:
-            self.stop_note()
-            self._mm2_sfx_active = False
-            self._mm2_last_sfx_hz = None
-            self._mm2_last_sfx_cd = None
+        else:
+            self._end_mm2_sfx(now_fn())
+        self._mm2_last_sfx_cd = sfx_cd
 
     def _close_device_locked(self):
         if self._hmidi is not None and _winmm is not None:

@@ -214,14 +214,10 @@ class DOSBoxHook:
         return False
 
     def _align_dos_block(self, base_val):
-        """Return aligned DOS conventional base (base_val or base_val+0x20) if BIOS sig found."""
-        b0 = self.read_abs(base_val + 0xFE054, 64)
-        if b0 and b"DOSBox" in b0:
-            return base_val
-        b1 = self.read_abs(base_val + 0xFE074, 64)
-        if b1 and b"DOSBox" in b1:
-            return base_val + 0x20
-        return None
+        """Return the address of guest 0000:0000: its BIOS name is at F000:E061, but the block may start 0x20 early."""
+        bios = self.read_abs(base_val + 0xFE061, 0x40) or b""
+        shift = bios.find(b"DOSBox FakeBIOS")
+        return base_val + shift if shift >= 0 else None
 
     def _find_dos_base(self, require_signature=False):
         """Scan process memory for the 16MB/32MB DOSBox RAM block."""

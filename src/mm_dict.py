@@ -1416,8 +1416,8 @@ class DictionaryManager:
             return self.spells_by_en[norm]
         if ctx == "roster" and norm in _MM2_CLS_ABBR_KO:
             return _MM2_CLS_ABBR_KO[norm]
-        if ctx == "controls" and norm in ("ON", "ON/OFF"):
-            return "켜기" if norm == "ON" else "켜기/끄기"
+        if ctx == "controls" and norm in ("ON", "4) DELAY"):
+            return "켜기" if norm == "ON" else "4) 지연 속도"
         if ctx == "quickref_cond":
             parts = [p.strip() for p in norm.replace(",", " ").split() if p.strip()]
             if parts and all(p in _COND_KO for p in parts):

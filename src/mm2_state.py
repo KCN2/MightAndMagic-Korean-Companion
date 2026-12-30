@@ -89,6 +89,8 @@ OFF_OUTDOOR_FACING = 17927     # uint8
 OFF_MAP_APPEARANCE = 17942     # 256 bytes (16x16 walls)
 OFF_MAP_ATTRIBUTES = 18198     # 256 bytes (16x16 attributes)
 OFF_PARTY_INFO = 27232         # 24 * 130 bytes (roster)
+# DS:57BA/580E, six slots of the open shop; DS:583E points to the shopper's record
+OFF_SHOP_ITEMS, OFF_SHOP_FLAGS, OFF_SHOPPER = 0x57BA - 0x13C0, 0x580E - 0x13C0, 0x583E - 0x13C0
 OFF_HIRELING_CHARS = 30352     # 24 * 130 bytes (hirelings)
 OFF_FIRST_CHAR_INTERNAL = 32288  # 8 * 130 bytes (active party)
 OFF_MONSTER_COMBAT_STATUS = 35782
@@ -257,6 +259,8 @@ def parse_mm2_character(rec):
         "exp": exp,
         "gold": gold,
         "awards": bytes(rec[118:130]),
+        "skill_ids": (sk1, sk2),
+        "cur_might": rec[107],
     }
 
 
@@ -515,9 +519,8 @@ _MM2_OP_SIZE = (0, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 2, 2, 1, 2, 2, 13, 11, 1,
                 3, 3, 3, 2, 1, 1, 3, 1, 15, 2, 2, 3, 3, 1, 11, 4, 2)
 _MM2_OP_HARM = {0x0C, 0x0E, 0x12, 0x13, 0x31}  # teleport, special event, fight, fight, damage
 _MM2_OP_STOP = {0x0F, 0x14, 0x29}
-# Character byte tested by command 0x15, as an index into "awards" (record bytes 118..129). 0x77 and 0x78 both
-# read byte 118 in the game itself.
-_MM2_AWARD = {0x74: 3, 0x75: 4, 0x76: 5, 0x77: 0, 0x78: 0, 0x79: 2, 0x7A: 6, 0x7B: 7, 0x7C: 8, 0x7D: 9, 0x7E: 10, 0x7F: 11}
+# Character byte tested by command 0x15, as an index into "awards" (record bytes 118..129).
+_MM2_AWARD = {0x74: 3, 0x75: 4, 0x76: 5, 0x77: 0, 0x78: 1, 0x79: 2, 0x7A: 6, 0x7B: 7, 0x7C: 8, 0x7D: 9, 0x7E: 10, 0x7F: 11}
 
 
 def _mm2_var_address(var):
@@ -675,6 +678,39 @@ def _mm2_kalohn_needs(party_items):
     return lines
 
 
+# The two high bits of an item slot's bonus byte: who may wear it (DS:3404, texts at DS:44CE).
+_MM2_ITEM_ALIGNMENTS = (None, "악", "선", "중립")
+_MM2_ALIGNMENT_WEARER = (None, 2, 0, 1)  # the current alignment (record byte 106) each one asks for
+
+
+def mm2_item_alignments(roster, shop):
+    """Every carried and shop item: {(owner, slot letter, item id, bonus, alignment or None, class, alignment fits)}.
+    The shop's owner is ""; its class and alignment are the shopper's."""
+    found = set()
+
+    def add(owner, rec, slots, ids, flags):
+        found.update((owner, slot, iid, flag & 0x3F, _MM2_ITEM_ALIGNMENTS[flag >> 6], rec[15],
+                      not flag >> 6 or rec[106] == _MM2_ALIGNMENT_WEARER[flag >> 6])
+                     for slot, iid, flag in zip(slots, ids, flags) if iid)
+
+    for i in range(0, len(roster or b"") - 129, 130):
+        rec = roster[i:i + 130]
+        owner = " ".join(rec[:10].split(b"\0")[0].decode("ascii", "replace").split()).upper()
+        if owner:
+            add(owner, rec, "123456", rec[40:46], rec[52:58])
+            add(owner, rec, "ABCDEF", rec[58:64], rec[70:76])
+    shopper = int.from_bytes(shop[-2:], "little") - (0x13C0 + OFF_PARTY_INFO) if shop else -1
+    if 0 <= shopper <= len(roster or b"") - 130 and shopper % 130 == 0:
+        add("", roster[shopper:shopper + 130], "ABCDEF", shop[:6], shop[OFF_SHOP_FLAGS - OFF_SHOP_ITEMS:][:6])
+    return frozenset(found)
+
+
+def mm2_item_blocked(item, class_id, fits):
+    """Would the game refuse to equip it (2CMDS.OVL 0x9B4)? Things nobody equips, like potions, work for everyone."""
+    wearable = (item["equip_attr"], item["equip_bonus"]) != (15, 0)
+    return wearable and not (fits and item["usable_mask"] & (0x80 >> class_id))
+
+
 def _mm2_quest(name, done, done_detail, started, active_detail, can_start, start_detail):
     if done:
         return {"name": name, "status": "done", "badge": "완료", "detail": done_detail}
@@ -685,10 +721,48 @@ def _mm2_quest(name, done, done_detail, started, active_detail, can_start, start
     return {"name": name, "status": "idle", "badge": "미시작", "detail": f"시작: {start_detail}"}
 
 
-def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items):
+def _mm2_skill_holder(party, skill):
+    """Name of a member with this skill, as command 0x32 looks for one: anyone in the party who is not dead."""
+    return next((ch["name"] for ch in party if ch["condition_raw"] < 0x81 and skill in ch["skill_ids"]), None)
+
+
+def _mm2_party_bits(party, index):
+    """One "awards" byte as most scripts test it (command 0x15 with who = 0): set if any member has the bit."""
+    bits = 0
+    for ch in party:
+        bits |= ch["awards"][index]
+    return bits
+
+
+def _mm2_condition(met, text, missing=""):
+    return f"조건: {text} — " + ("충족" + (f" ({met})" if isinstance(met, str) else "") if met else f"미충족{missing}")
+
+
+def _mm2_crusader(party):
+    return _mm2_condition(_mm2_skill_holder(party, 4), "파티에 십자군 기술 보유자",
+                          ", 툰다라 (2,14)에서 250골드에 습득")
+
+
+def _mm2_queen_ready(member):
+    """Has the '+' and has won the black triple crown, now or before the reward was taken."""
+    a = member["awards"]
+    return bool(a[3] & 0x80 and (a[9] & 0x0E == 0x0E or a[10] & 0x20 or a[11] & 0x10))
+
+
+def _mm2_arena_line(bits):
+    """The arenas still to win. 2BRAIN.OVL 0x20A sets one bit per ticket color and arena."""
+    return " · ".join(name for name, won in zip(_MM2_ARENAS, bits) if not won)
+
+
+_MM2_ARENAS = ("투기장(미들게이트)", "콜로세움(아틀란티움)", "몬스터 볼(샌드소바)")
+
+
+def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items, party):
     """The main story in play order; every open step says what starts it."""
+    not_ready = [ch["name"] for ch in party if not _mm2_queen_ready(ch)]
     plus = bool(guilds & 0x80)
     crowns = 3 if q2 & 0x2010 else bin(arena & 0x0E).count("1")
+    q2 = _mm2_party_bits(party, 10) << 8 | _mm2_party_bits(party, 11)
     met_queen, saved_king = bool(q2 & 0x10), bool(q2 & 0x02)
     trial = _MM2_CLASS_TRIALS.get(member.get("class"), "직업별 시험 완수")
 
@@ -702,20 +776,21 @@ def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items):
                          "해당 직업끼리만 가야 하며 도적은 동행 가능. 끝나면 D-2 파뷰 산 (7,0)에 보고"),
         _mm2_quest("2. 검은 삼관왕",
                    crowns == 3, "투기장 · 몬스터 볼 · 콜로세움 승리",
-                   crowns, f"검정 티켓 경기 승리 ({crowns}/3) — 투기장 · 몬스터 볼 · 콜로세움",
-                   True, "마을 대장간에서 검정 티켓을 사서 투기장 · 몬스터 볼 · 콜로세움에서 1승씩"),
+                   crowns, f"검정 {crowns}/3 — {_mm2_arena_line([arena & b for b in (2, 4, 8)])}",
+                   True, f"마을 대장간에서 검정 티켓 구입 — {_mm2_arena_line((0, 0, 0))}"),
         _mm2_quest("3. 라만다 여왕 알현",
                    met_queen, "선택받은 자로 임명됨",
                    False, "",
-                   plus and crowns == 3,
+                   not not_ready,
                    "D-2 룩수스 왕궁 (7,13) 왕좌로 가기\n"
-                   "조건: 고용병을 포함한 파티 전원이 '+'와 검은 삼관왕 보유\n"
+                   + _mm2_condition(not not_ready, "고용병을 포함한 파티 전원이 '+'와 검은 삼관왕 보유",
+                                    f" ({', '.join(not_ready)})") + "\n"
                    "왕궁 입구는 D-2 (14,14), 성 열쇠가 없으면 경비병과 전투"),
         _mm2_quest("4. 피바디 경의 하인 셔먼",
                    q2 & 0x0200, "파인허스트 성 (2,5)의 타임머신 사용 가능",
                    q2 & 0x0100, "B-4 (10,1)에서 아마존을 물리친 뒤, 여관에서 셔먼을 고용해 피바디 경에게 데려가기",
-                   True, "A-2 파인허스트 성 (4,3)의 피바디 경에게 말 걸기\n"
-                         "조건: 파티에 십자군 기술 보유자. 성 입구는 A-2 (1,1)"),
+                   _mm2_skill_holder(party, 4), "A-2 파인허스트 성 (4,3)의 피바디 경에게 말 걸기\n"
+                                                f"{_mm2_crusader(party)}\n성 입구는 A-2 (1,1)"),
         _mm2_quest("5. 칼론 왕과 메가 드래곤",
                    saved_king, "9세기의 칼론 왕을 구함",
                    met_queen, "\n".join([battle] + (["남은 준비물:"] + needs if needs else ["준비물을 모두 갖춤"])),
@@ -746,10 +821,9 @@ _MM2_GUILDS = (  # rec[121] bit
     (0x10, "불카니아 (3,7) 10,000골드"),
     (0x20, "샌드소바 (0,12) 200골드"),
 )
-_MM2_CRUSADER = "조건: 파티에 십자군 기술 보유자 — 툰다라 (2,14)에서 250골드"
 
 
-def _mm2_royal_quests(awards, party_items, item_names_ko):
+def _mm2_royal_quests(awards, party_items, item_names_ko, party):
     """Quests handed out inside the castles; bits read from 2CAVES.OVL and the event scripts."""
     errand, lord, visit, story = awards[2], awards[6], awards[7], awards[11]
     slayer = lord & 0x01  # which lord gave the running quest
@@ -761,38 +835,46 @@ def _mm2_royal_quests(awards, party_items, item_names_ko):
         errand_now = f"{slayer_at}에게 보고" if lord & 0x02 else "지정한 몬스터를 처치한 뒤 " + slayer_at + "에게 보고"
     else:
         errand_now = f"{(item_names_ko or {}).get(errand, f'아이템 #{errand}')} — {hoardall_at}에게 가져가기"
-    free = not (big or errand)
-    busy = "" if free else "\n지금 받은 영주 의뢰를 끝내야 함"
+    # The lords turn the whole party away while anyone in it still has a quest (2CAVES.OVL 0x1122).
+    questing = [ch["name"] for ch in party if ch["awards"][2] or ch["awards"][6] & 0x04]
+    busy = "\n" + _mm2_condition(not questing, "진행 중인 영주 의뢰가 파티에 없음", f" ({', '.join(questing)})")
+    crusader = _mm2_crusader(party)
+    free = _mm2_skill_holder(party, 4) and not questing
+    hero, hirelings = _mm2_skill_holder(party, 8), [ch["name"] for ch in party if ch.get("roster", 0) >= 24]
+    strong = party[0]["cur_might"] >= 40
     return [
         _mm2_quest("호달 경 · 세 자루의 검", lord & 0x08, "경험치 100,000 획득",
                    big and not slayer, "\n".join(["남은 검:"] + swords) if swords else f"{hoardall_at}에게 보고",
-                   free, f"C-1 {hoardall_at}에게서 D번 의뢰 선택\n{_MM2_CRUSADER}\n"
-                         f"성 입구는 C-1 (3,14){busy}"),
+                   free, f"C-1 {hoardall_at}에게서 D번 의뢰 선택\n{crusader}{busy}\n"
+                         "성 입구는 C-1 (3,14)"),
         _mm2_quest("슬레이어 경 · 세 괴수", lord & 0x10, "경험치 1,000,000 획득",
                    big and slayer, "\n".join(["남은 괴수:"] + envoys) if envoys else f"{slayer_at}에게 보고",
-                   free, f"D-4 {slayer_at}에게서 D번 의뢰 선택\n{_MM2_CRUSADER}\n"
-                         f"성 입구는 D-4 (13,1){busy}"),
+                   free, f"D-4 {slayer_at}에게서 D번 의뢰 선택\n{crusader}{busy}\n"
+                         "성 입구는 D-4 (13,1)"),
         _mm2_quest("영주의 심부름 (반복 가능)", False, "", errand, errand_now,
-                   free, f"호달 경은 아이템, 슬레이어 경은 몬스터 처치 — A~C번 의뢰 선택\n{_MM2_CRUSADER}{busy}"),
+                   free, f"호달 경은 아이템, 슬레이어 경은 몬스터 처치 — A~C번 의뢰 선택\n{crusader}{busy}"),
         _mm2_quest("머레이 · 던 처치", story & 0x80, "100,000골드 획득",
                    story & 0x40, "B-4 머레이의 동굴 (1,8)로 돌아가 보고" if visit & 0x20
                    else "D-4 여명의 동굴 (8,9)에서 던 처치",
-                   True, "B-4 (2,2) 머레이의 동굴 (1,8)의 머레이에게 말 걸기\n"
-                         "조건: 영웅 기술 보유자, 첫 번째 캐릭터의 힘 40 이상, 고용병 없음"),
+                   hero and strong and not hirelings, "\n".join((
+                       "B-4 (2,2) 머레이의 동굴 (1,8)의 머레이에게 말 걸기",
+                       _mm2_condition(hero, "파티에 영웅 기술 보유자"),
+                       _mm2_condition(strong, "첫 번째 캐릭터의 힘 40 이상", f" ({party[0]['name']})"),
+                       _mm2_condition(not hirelings, "고용병 없음", f" ({', '.join(hirelings)})")))),
     ]
 
 
-def _mm2_side_quests(awards, party_items):
-    guilds, town, visit = awards[3], awards[5], awards[7]
-    arena, druid = (awards[8], awards[9]), awards[10]
+def _mm2_side_quests(awards, party_items, party):
+    guilds, town, visit = awards[3], _mm2_party_bits(party, 5), awards[7]
+    arena, druid = (awards[8], awards[9]), _mm2_party_bits(party, 10)
     meal_cnt = bin((awards[0] | (awards[1] << 8)) & 0x7FFF).count("1")
     missing_guilds = [f"· {where}" for bit, where in _MM2_GUILDS if not guilds & bit]
     crowns = [
-        (bin(arena[i] & mask).count("1"), color, ticket, prize)
-        for i, mask, color, ticket, prize in (
-            (0, 0x07, "초록", "초록 열쇠 미들게이트 (1,8)", "우드헤이븐 성 (10,6)"),
-            (0, 0x38, "노랑", "노랑 열쇠 샌드소바 (6,2)", "파인허스트 성 (13,3)"),
-            (1, 0x61, "빨강", "빨강 열쇠 불카니아 (0,8)", "힐스톤 성 (11,4)"),
+        ([arena[i] & b for b in bits], color, ticket, prize)
+        for i, bits, color, ticket, prize in (
+            (0, (0x01, 0x02, 0x04), "초록", "초록 열쇠 미들게이트 (1,8)", "우드헤이븐 성 (10,6)"),
+            (0, (0x08, 0x10, 0x20), "노랑", "노랑 열쇠 샌드소바 (6,2)", "파인허스트 성 (13,3)"),
+            (1, (0x20, 0x40, 0x01), "빨강", "빨강 열쇠 불카니아 (0,8)", "힐스톤 성 (11,4)"),
         )
     ]
     haart_needs = []
@@ -801,7 +883,8 @@ def _mm2_side_quests(awards, party_items):
     if 225 not in party_items:
         haart_needs.append("· +7 요대 — 타임머신 7번(8세기) E-2 (5,4)의 롱 원")
     return [
-        _mm2_quest("노르돈 · 황금 성배", town & 0x02, "경험치 2,000 · 매의 눈 주문 획득",
+        _mm2_quest("노르돈 · 황금 성배", town & 0x12 and not town & 0x01,  # 0x10 (sons freed) clears 0x02
+                   "경험치 2,000 · 매의 눈 주문 획득",
                    town & 0x01, "미들게이트 (10,2)의 노르돈에게 보고" if 224 in party_items
                    else "미들게이트 지하 동굴 (0,7)에서 황금 성배 찾기",
                    True, "미들게이트 (10,2)의 노르돈에게 말 걸기"),
@@ -827,10 +910,11 @@ def _mm2_side_quests(awards, party_items):
                    len(missing_guilds) < 5, "\n".join([f"가입 {5 - len(missing_guilds)}/5, 남은 곳:"] + missing_guilds),
                    True, "\n".join(["마을마다 가입비를 내고 가입"] + missing_guilds)),
         _mm2_quest("투기장 삼관왕 · 초록 / 노랑 / 빨강 (반복 가능)", False, "",
-                   any(n for n, *_ in crowns),
-                   "\n".join(f"· {color} {n}/3" + (f" — {prize} 주교에게 보상 받기, {key}" if n == 3 else "")
-                             for n, color, key, prize in crowns),
-                   True, "마을 대장간에서 같은 색 티켓을 사서 투기장 · 몬스터 볼 · 콜로세움에서 1승씩\n"
+                   any(any(won) for won, *_ in crowns),
+                   "\n".join([f"· {color} {sum(map(bool, won))}/3 — "
+                              + (f"{prize} 주교에게 보상 받기, {key}" if all(won) else _mm2_arena_line(won))
+                              for won, color, key, prize in crowns]),
+                   True, f"마을 대장간에서 초록 · 노랑 · 빨강 티켓 구입 — {_mm2_arena_line((0, 0, 0))}\n"
                          "세 곳을 모두 이기면 성에 갇힌 같은 색 주교를 열쇠로 풀어 보상 받기"),
         _mm2_quest("미식가 · 주점 별미 15종 (반복 가능)", False, "",
                    meal_cnt, "A-3 (7,7)의 미식가에게 보고" if meal_cnt >= 15 else f"특선 요리 {meal_cnt}/15",
@@ -847,27 +931,84 @@ def _mm2_side_quests(awards, party_items):
     ]
 
 
+# (first hireling, second or None, how to win them over): roster slots 24+n, unlocked by DS:3F6+n.
+# Places follow the event scripts and the game's own list in Castle Xabran's Hireling Hall.
+_MM2_HIRELINGS = (
+    (0, 1, "노르돈의 의뢰를 마치고 노르돈나의 의뢰를 받아 미들게이트 지하 (0,15)에서 구출"),
+    (2, None, "샌드소바 주점 A번 특선 요리를 먹고 샌드소바 (4,10) 방문"),
+    (3, 4, "불카니아 주점 B번 특선 요리(튀긴 트롤 간)를 먹고 불카니아 (4,2)의 전투에서 승리"),
+    (5, 6, "아틀란티움 (0,14)에 갇힌 두 사람 구출"),
+    (7, 8, "불카니아 지하 (1,14)에서 수갑을 풀어 주기"),
+    (9, 10, "툰다라 (15,10) 설인의 식료품 저장고에서 구출"),
+    (11, 12, "D-4 힐스톤 성 (8,4)의 두 죄수 풀어 주기"),
+    (13, 14, "D-1 (14,1)의 오크 보조르크 일당 처치"),
+    (15, 16, "B-4 (10,1)의 아마존 처치"),
+    (17, 18, "A-3 (8,1)에서 만나기"),
+    (19, 20, "A-2 사라킨의 광산 (7,2)에서 구출"),
+    (21, 22, "D-4 여명의 동굴 (4,11)에서 구출"),
+    (23, None, "D-3 (1,14)의 리치 군주 처치"),
+)
+_MM2_INNS = ("미들게이트", "아틀란티움", "툰다라", "불카니아", "샌드소바")
+
+
+def _mm2_hireling_section(snap, party):
+    """Hirelings to collect. Names, levels and inns are read live, and the unlock flags are party-wide."""
+    unlocked, roster = snap["ds"][0x3F6 - 0x380:][:24], snap["hirelings"]
+    # First step already done -> what is left. Anyone can take the first step, so no entry is ever "not startable".
+    left = {}
+    sons = _mm2_party_bits(party, 5)
+    if sons & 0x0C:
+        left[0] = "미들게이트 (1,2)의 노르돈나에게 보고" if sons & 0x08 else "미들게이트 지하 (0,15)에서 구출"
+    if _mm2_party_bits(party, 0) & 0x08:
+        left[2] = "특선 요리를 먹음 — 샌드소바 (4,10) 방문"
+    if _mm2_party_bits(party, 1) & 0x04:
+        left[3] = "특선 요리를 먹음 — 불카니아 (4,2)의 전투에서 승리"
+    items = []
+    for first, second, how in _MM2_HIRELINGS:
+        pair = [n for n in (first, second) if n is not None and roster[n]]
+        if not pair:
+            continue
+        done = []
+        for n in pair:
+            ch = roster[n]
+            town = (ch["town"] & 0x7F) - 1
+            inn = f"{_MM2_INNS[town]} 여관" if 0 <= town < 5 else "여관"
+            here = any(member.get("roster") == 24 + n for member in party)
+            done.append(f"{ch['name']}: " + ("동행 중" if here else f"{inn}에서 고용"))
+        items.append(_mm2_quest(
+            " · ".join(f"{roster[n]['name']} ({roster[n]['class']} Lv{roster[n]['level']})" for n in pair),
+            all(unlocked[n] for n in pair), "\n".join(done), first in left, left.get(first), True, how))
+        items[-1]["detail"] = items[-1]["detail"].replace("시작: ", "방법: ", 1)
+    return {"key": "npc", "title": "☻ 고용 NPC (파티 공용)", "items": items,
+            "summary": f"해금 {sum(map(bool, unlocked))}/24"}
+
+
 def build_mm2_quest_sections(member, snap=None, party_items=frozenset(), show_all=False, item_names_ko=None):
     """Build Option A 4-category structured quest log for an MM2 character."""
     awards = member.get("awards") or bytes(12)
+    party = (snap or {}).get("party") or [member]
     guilds = awards[3] if len(awards) > 3 else 0
     advancement = awards[4] if len(awards) > 4 else 0
     arena = ((awards[8] << 8) | awards[9]) if len(awards) >= 10 else 0
     q2 = ((awards[10] << 8) | awards[11]) if len(awards) >= 12 else 0
 
     # 1. 메인 퀘스트
-    main_items = _mm2_main_quests(member, advancement, guilds, arena, q2, party_items)
+    main_items = _mm2_main_quests(member, advancement, guilds, arena, q2, party_items, party)
     sections = [{"key": "main", "title": "★ 메인 퀘스트", "summary": "", "items": main_items}]
 
     # 2. 왕실 의뢰, 3. 사이드
     sections += [
         {"key": "lord", "title": "⚔ 왕실 의뢰", "summary": "",
-         "items": _mm2_royal_quests(awards, party_items, item_names_ko)},
+         "items": _mm2_royal_quests(awards, party_items, item_names_ko, party)},
         {"key": "side", "title": "◆ 사이드 · 투기장 · 길드", "summary": "",
-         "items": _mm2_side_quests(awards, party_items)},
+         "items": _mm2_side_quests(awards, party_items, party)},
     ]
 
-    # 4. 수집품
+    # 4. 고용 NPC
+    if snap and snap.get("ds") and snap.get("hirelings"):
+        sections.append(_mm2_hireling_section(snap, party))
+
+    # 5. 수집품
     quest_ids = sorted(i for i in party_items if i >= 215)
     if quest_ids or show_all:
         if quest_ids:
@@ -946,6 +1087,7 @@ class MM2State:
                     rec = roster_blk[ridx * 130 : (ridx + 1) * 130]
                     ch = parse_mm2_character(rec)
                     if _valid_char(ch):
+                        ch["roster"] = ridx
                         party.append(ch)
         if not party and num_chars > 0:
             party_blk = self.hook.read_bytes(self.anchor + OFF_FIRST_CHAR_INTERNAL, 8 * 130)
@@ -969,6 +1111,10 @@ class MM2State:
             "in_combat": low[4160 + OFF_PLAY_MODE] == 2,
             "is_outdoor": is_outdoor,
             "party": party,
+            "hirelings": [parse_mm2_character(roster_blk[i * 130:(i + 1) * 130]) for i in range(24, 48)]
+            if roster_blk and len(roster_blk) >= 48 * 130 else [],
+            "item_alignments": mm2_item_alignments(
+                roster_blk, self.hook.read_bytes(self.anchor + OFF_SHOP_ITEMS, OFF_SHOPPER - OFF_SHOP_ITEMS + 2)),
             "live_appearance": map_blk[OFF_MAP_APPEARANCE - OFF_OUTDOOR_FACING : OFF_MAP_APPEARANCE - OFF_OUTDOOR_FACING + 256],
             "live_attributes": map_blk[OFF_MAP_ATTRIBUTES - OFF_OUTDOOR_FACING : OFF_MAP_ATTRIBUTES - OFF_OUTDOOR_FACING + 256],
         }

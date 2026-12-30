@@ -228,6 +228,14 @@ def party_item_ids(party):
     return {i for member in party for i in member["equipped"] + member["backpack"]}
 
 
+def visible_quest_sections(sections, show_all):
+    """Without "show all", leave out finished quests and those that cannot be started yet."""
+    if show_all:
+        return sections
+    kept = ({**sec, "items": [q for q in sec["items"] if q["status"] not in ("done", "idle")]} for sec in sections)
+    return [sec for sec in kept if sec["items"]]
+
+
 def lord_item_hint(member, party_items):
     items = MM1_LORD_QUEST_ITEMS.get(member["quest_id"])
     if not items:
@@ -477,7 +485,7 @@ def build_quest_sections(member, snap=None, party_items=frozenset(), show_all=Fa
     # 1. ★ 메인 퀘스트
     main_items = []
     if flags == 0 and astral == 0:
-        main_items.append(_qitem("1부 · 전령과 개 석상", "idle", "미시작", "소피갈 던전에서 전령 의뢰 수락"))
+        main_items.append(_qitem("1부 · 전령과 개 석상", "ready", "시작 가능", "소피갈 던전에서 전령 의뢰 수락"))
     elif not (flags & 0x80) and astral == 0:
         main_items.append(_qitem("1부 · 전령과 개 석상", "active", "진행", courier_objective(flags, 0, 0, party_items)))
     else:
@@ -552,7 +560,7 @@ def build_quest_sections(member, snap=None, party_items=frozenset(), show_all=Fa
     if not show_all:
         lord_items.append(_qitem(
             "영주별 진행률",
-            "done" if total_done == 21 else "idle",
+            "done" if total_done == 21 else "info",
             "완료" if total_done == 21 else "요약",
             f"아이언피스트 {lord_counts[0]}/7 · 인스펙트론 {lord_counts[1]}/7 · 해커 {lord_counts[2]}/7",
         ))
@@ -666,7 +674,7 @@ def build_quest_sections(member, snap=None, party_items=frozenset(), show_all=Fa
         if answered >= 5:
             side_items.append(_qitem("트리비아 섬 (B-4 지상)", "done", "완료", "퀴즈 5/5 완료 · 보석 250개"))
         elif not snap.get("trivia_started") and not answered:
-            side_items.append(_qitem("트리비아 섬 (B-4 지상)", "idle", "대기", "입장료 500골드를 내거나 나뭇가지를 당겨 시작"))
+            side_items.append(_qitem("트리비아 섬 (B-4 지상)", "ready", "시작 가능", "입장료 500골드를 내거나 나뭇가지를 당겨 시작"))
         else:
             side_items.append(_qitem("트리비아 섬 (B-4 지상)", "active", "진행", f"질문 5개 맞히기 ({answered}/5)"))
     elif show_all:

@@ -497,6 +497,9 @@ def build_mm3_quest_sections(member, snap=None, party_items=frozenset(), show_al
                "분수마을 구원 또는 힘의 축복 일부 달성",
                "A-1 분수마을 동굴 및 힘의 신전"),
     ]
+    for item in main_items:
+        if item["status"] == "idle":
+            item["status"] = "info"  # nothing in the save tells whether these can be started, so never hide them
     sections = [{"key": "main", "title": "★ 메인 퀘스트", "summary": "", "items": main_items}]
 
     # 2. 유물 · 성주 의뢰

@@ -100,6 +100,10 @@ _MM2_LEADER_CTRL_RE = re.compile(
     r"^([12])\)\s*(Sounds|Walk Beep)\s*/$",
     re.I,
 )
+_MM2_CTRL_CHOICES_RE = re.compile(r"(?:(ON)(/)(OFF)|(4\) Delay) " + "".join(f"({n})" for n in range(10)) + ")")
+# "3) Mace +2", "A) Torch" or "Sir Felgar found Mace +2"
+_MM2_ITEM_LINE_RE = re.compile(
+    r"(?:(?P<who>.+) found |(?P<slot>[1-6A-F])\) ?)(?P<item>.+?)(?: *\+(?P<bonus>\d+))?\s*$")
 _MM2_PROF_EQ_COL_RE = re.compile(r"^(Class|Race|Align|Sex)=\s*(.*)$", re.I)
 _MM2_DASH_WORD_RE = re.compile(r"^-\s+([A-Za-z][A-Za-z -]*)$")
 _MM2_NUM_DASH_WORD_RE = re.compile(r"^([1-8])\s*-\s*([A-Za-z][A-Za-z -]*)$")
@@ -750,6 +754,8 @@ class MM2ScreenExtractor:
         """Stock starts at a fixed column, one space from the left menu or touching it: "G-Gather Gold-D) Thief's Pick"."""
         if row_str[col] not in "-ABCDEF" or (row_str[col] != "-" and row_str[col - 1] != " "):
             return False
+        if re.match(r"-?[A-F]\)\s*$", row_str[col:end]):  # an empty slot, but not the end of "Sell (A-F)"
+            return row_str[col - 2:col] != "(A"
         m = re.match(r"-?[A-F]\) (\S.*?)(?= {2}| ?\+\d| -\d|\s*$)", row_str[col:end])
         return bool(m and self.dict._item_ko(m[1].upper()))
 
@@ -824,6 +830,29 @@ class MM2ScreenExtractor:
         return spans
 
     party_names = frozenset()  # upper-case names of the current party, set by the overlay
+
+    item_alignments = frozenset()  # (owner, slot, item name, bonus, alignment, cannot equip), set by the overlay
+
+    def _mark_item_alignments(self, grid, directives):
+        """Add "(선)" after items only one alignment may wear, and the shop's "-" before those this character cannot."""
+        if not self.item_alignments:
+            return
+        owner = next((m[1] for row in grid[:3] if (m := re.search(r"[1-8]\) ([^:]+):", row))), "")
+        owner = " ".join(owner.split()).upper()
+        for d in list(directives):
+            m = _MM2_ITEM_LINE_RE.match(d.get("src", ""))
+            if not m or d.get("rows", 1) != 1:
+                continue
+            who = " ".join(m["who"].split()).upper() if m["who"] else owner
+            item = (m["item"].strip().upper(), int(m["bonus"] or 0))
+            hits = [a for a in self.item_alignments if a[0] == who and a[2:4] == item and m["slot"] in (None, a[1])]
+            if m["slot"] and any(a[5] for a in hits) and grid[d["row"]][d["col"] - 1] == " ":
+                directives.append({**d, "col": d["col"] - 1, "span_cols": 1, "text": "-", "src": "-", "align": "center"})
+            marks = {a[4] for a in hits}
+            mark = marks.pop() if len(marks) == 1 else None  # two alike with different alignments: do not guess
+            if mark:
+                head, tail = (d["text"][:-4], " 발견!") if d["text"].endswith(" 발견!") else (d["text"], "")
+                d["text"] = f"{head} ({mark}){tail}"
 
     def _is_party_name(self, text):
         name = re.sub(r"^[*+]?[A-X1-8](?:\)|-)\s*", "", text.strip())
@@ -932,6 +961,11 @@ class MM2ScreenExtractor:
             if all(self._translate_span(s) for _, s in parts):
                 return [(col + off, len(s), s) for off, s in parts]
 
+        # Controls: one span per choice, so that only the inverted one is highlighted.
+        m_ch = _MM2_CTRL_CHOICES_RE.fullmatch(span_text)
+        if m_ch:
+            return [(col + m_ch.start(i), len(s), s) for i, s in enumerate(m_ch.groups(), 1) if s]
+
         # The icon is drawn separately so the command stays at its original column.
         m_arr = _MM2_ARROW_LABEL_RE.match(span_text)
         if m_arr:
@@ -958,8 +992,24 @@ class MM2ScreenExtractor:
                 (col + m_rc.start(3), len(m_rc.group(3)), m_rc.group(3)),
             ]
 
+        m_opt = _MM2_SPLIT_OPTIONS_HOTKEY_RE.match(span_text)
+        if m_opt:
+            rest_off = m_opt.start(3)
+            out = [(col, len(m_opt.group(1)), m_opt.group(1))]
+            for mk in re.finditer(r"[A-Z]-[A-Za-z]+", span_text[rest_off:]):
+                out.append((col + rest_off + mk.start(), len(mk.group()), mk.group()))
+            return out if len(out) > 1 else [(col, len(span_text), span_text)]
+
+        if (
+            span_text.upper() != "D-DELAY P-PROT Q-QUICK"
+            and re.fullmatch(r"[A-Z]-[A-Za-z]+(?:\s+[A-Z]-[A-Za-z]+)+", span_text)
+        ):
+            return [
+                (col + mk.start(), len(mk.group()), mk.group())
+                for mk in re.finditer(r"[A-Z]-[A-Za-z]+", span_text)
+            ]
+
         for pat in (
-            _MM2_SPLIT_OPTIONS_HOTKEY_RE,
             _MM2_SPLIT_SPELLBOOK_LVL_RE,
             _MM2_SPLIT_PARTY_HP_RE,
             _MM2_SPLIT_PROTECT_VAL_RE,
@@ -1369,6 +1419,13 @@ class MM2ScreenExtractor:
                 reserved.update((r, r + 1))
         return out
 
+    @staticmethod
+    def _price_beside_name(name_row, price_row, price, col, fg, bg):
+        """The Korean name fits on the first line of a wrapped dish: move its price up there and blank the old one."""
+        base = {"col": col, "span_cols": len(price), "rows": 1, "fg": fg, "bg": bg, "align": "left",
+                "src": price, "translated": True, "keep_align": True}
+        return [{**base, "row": name_row, "text": price}, {**base, "row": price_row, "text": ""}]
+
     def _join_column_sentences(self, grid, directives, raw_spans):
         """Join a sentence wrapped inside one column, even when another column shares its rows.
 
@@ -1405,8 +1462,8 @@ class MM2ScreenExtractor:
                 ko = self.dict.lookup_sentence(joined)
                 if ko is None and any(isinstance(g[6], int) for g in group):
                     ko = self._translate_span(joined, combat=False)
-                price = None
-                if ko is None:  # a menu price one space after the second line
+                price, dish = None, re.match(r"[A-F]\) ", first[3])
+                if ko is None and dish:  # a menu price one space after the second line
                     price = re.fullmatch(r"(.+?) (\d+)", joined)
                     if price and group[-1][3] == price[2]:
                         price = None  # a number alone on its line is another field: "Lvl" above "1"
@@ -1422,19 +1479,78 @@ class MM2ScreenExtractor:
                     "rows": size, "text": ko, "fg": first[4], "bg": first[5], "align": "left",
                     "src": joined, "translated": True,
                 })
+                last = group[-1]
                 if price:
-                    last, n_price = group[-1], len(price[2])
-                    directives[-1]["span_cols"] -= n_price + 1
                     directives[-1]["src"] = price[1]
-                    directives.append({
-                        "row": last[0], "col": last[1] + last[2] - n_price, "span_cols": n_price, "rows": 1,
-                        "text": price[2], "fg": last[4], "bg": last[5], "align": "left",
-                        "src": price[2], "translated": True,
-                    })
+                    cost = (price[2], last[1] + last[2] - len(price[2]))
+                elif not dish:
+                    cost = None
+                else:  # the same price further right is a span of its own
+                    cost = next(((s[3], s[1]) for s in spans if isinstance(s[6], int) and s[6] not in used
+                                 and s[0] == last[0] and s[1] >= last[1] + last[2] and s[3].isdigit()), None)
+                    used.update(s[6] for s in spans if cost and s[:2] == (last[0], cost[1]))
+                if cost:
+                    directives[-1]["span_cols"] = min(max(g[1] + g[2] for g in group), cost[1]) - col
+                    directives += self._price_beside_name(first[0], last[0], *cost, last[4], last[5])
                 break
+        # A dish whose name takes one line still has its price on the next: "B) Puree of Gnome" / "50".
+        for s in spans:
+            if isinstance(s[6], int) and s[6] not in used and s[3].isdigit():
+                dish = next((d for d in directives if d["row"] == s[0] - 1 and d.get("rows", 1) == 1
+                             and re.match(r"[A-F]\) \S", d["src"]) and d["col"] + d["span_cols"] <= s[1]), None)
+                if dish and not (grid[s[0]][dish["col"]:s[1]] + grid[s[0] - 1][s[1]:s[1] + s[2]]).strip():
+                    directives += self._price_beside_name(dish["row"], s[0], s[3], s[1], s[4], s[5])
+                    used.add(s[6])
         return used
 
+    _typed_prompt = None  # (row, the row up to where typing starts) of the last answer seen
+
+    @staticmethod
+    def _find_input_cursor(grid):
+        """(row, col) of the spinning cursor (| / - \\, all read as frame cells) right after the last text of a line."""
+        for r in range(1, min(23, len(grid) - 1)):
+            m = re.match(rf"(.*[^ {FRAME_CHAR}{UNKNOWN_CHAR}] ?)([{FRAME_CHAR}|{{]) *[{FRAME_CHAR}|{{]$", grid[r].rstrip())
+            if m and not all(grid[n][m.end(1):m.end(1) + 1] in (FRAME_CHAR, "|", "{", UNKNOWN_CHAR) for n in (r - 1, r + 1)):  # not a separator
+                return r, m.end(1)
+        return None
+
     def extract_directives(self, grid, colors=None, ctx=None, incap_slots=None, incap_names=None):
+        """Translate the screen; an answer being typed is set apart from its question and put after the Korean."""
+        def run(rows):
+            return self._extract_directives(rows, colors, ctx, incap_slots, incap_names)
+
+        cursor = self._find_input_cursor(grid) if grid else None
+        if cursor:
+            r, end = cursor
+            line = grid[r][:end].rstrip()
+            starts = [m.end() for m in re.finditer(r"[?:.!>][\"']?(?= |$)", line)]
+            tries = [len(line), *(s for s in reversed(starts) if s < len(line))]
+            tries.sort(key=lambda s: line[s - 1] != ":")  # "Name: y" is a field and an answer, not a phrase
+        elif grid and self._typed_prompt and grid[self._typed_prompt[0]].startswith(self._typed_prompt[1] + " "):
+            r, prompt = self._typed_prompt  # Enter was pressed: the cursor is gone, the answer still there
+            end = len(grid[r].rstrip(f"{FRAME_CHAR}|")) - 1
+            line, tries = grid[r][:end + 1].rstrip(), [len(prompt)]
+        else:
+            self._typed_prompt = None
+            return run(grid)
+        for start in tries:
+            typed = line[start:].strip()
+            rows = list(grid)
+            rows[r] = line[:start] + " " * (end + 1 - start) + grid[r][end + 1:]
+            directives = run(rows)
+            on_row = [d for d in directives if d["row"] <= r < d["row"] + d.get("rows", 1)]
+            asked = next((d for d in on_row if d.get("translated") and d["col"] < start <= d["col"] + d["span_cols"]), None)
+            if not asked or (typed and any(not d.get("translated") for d in on_row)):
+                continue
+            if typed:
+                self._typed_prompt = (r, line[:start])
+                if asked["align"] in ("left", "center"):
+                    asked["text"] += f" {typed}" + ("_" if cursor else "")
+                    asked["span_cols"] = max(asked["span_cols"], end + 1 - asked["col"])
+            return directives
+        return run(grid)
+
+    def _extract_directives(self, grid, colors, ctx, incap_slots, incap_names):
         if not grid:
             return []
         num_rows = min(25, len(grid))
@@ -1573,8 +1689,6 @@ class MM2ScreenExtractor:
                             while last < len(sub_flags) and sub_flags[last]:
                                 last += 1
                             inv_run = (first, last)
-                            if stext.upper() == "ON/OFF":
-                                inv_run = (0, 2) if first == 0 else (3, 5)  # 켜기/끄기
                             if rc and (scol + first) < len(rc):
                                 cand = rc[scol + first]
                                 if cand not in ("#FFFFFF", "#CCCCCC", "#000000"):
@@ -1602,13 +1716,15 @@ class MM2ScreenExtractor:
                             else "#000000"
                         )
 
-                    align = "center" if stext.upper() in ("(EQUIPPED)", "(BACKPACK)") else "left"
+                    align = "center" if stext.upper() in ("(EQUIPPED)", "(BACKPACK)", "OFF") else "left"
                     if _MM2_SPLIT_ROSTER_CLS_RE.match(txt) and off:
                         ko = self._translate_span(stext, ctx="roster", combat=is_combat)
                     elif _MM2_SPLIT_ROSTER_CLS_RE.match(txt):
                         ko = None  # roster row: the part before the class is a character name
                     elif is_logo_banner and r in logo_word_ko and stext.strip().upper() == logo_word_ko[r][0]:
                         ko = logo_word_ko[r][1]
+                    elif ctx == "controls" and slen2 == 1:  # "/" and delay digits, also when 3D scenery shares the row
+                        ko, align = stext, "center"
                     else:
                         ko = self._translate_span(stext, ctx=ctx, combat=is_combat)
                     if ko is not None:
@@ -1671,6 +1787,20 @@ class MM2ScreenExtractor:
                                 align = "center"
                                 center_col = scol + slen2 * 0.5
                             elif (
+                                is_combat
+                                and align == "left"
+                                and not inv_run
+                                and not is_inv
+                                and box_r - box_l >= 16
+                                and not _HOTKEY_PREFIX_RE.match(stext)
+                                and "-" not in stext
+                                and (scol - box_l) >= 3
+                                and (box_r - (scol + slen2)) >= 3
+                                and abs((scol - box_l) - (box_r - (scol + slen2))) <= 1
+                            ):
+                                align = "center"
+                                center_col = (box_l + box_r) * 0.5
+                            elif (
                                 not is_combat
                                 and align == "left"
                                 and not inv_run
@@ -1679,6 +1809,20 @@ class MM2ScreenExtractor:
                             ):
                                 align = "center"
                                 center_col = scol + slen2 * 0.5
+                            elif (
+                                is_combat
+                                and align == "left"
+                                and not inv_run
+                                and not is_inv
+                                and box_r - box_l >= 16
+                                and not _HOTKEY_PREFIX_RE.match(stext)
+                                and "-" not in stext
+                                and (scol - box_l) >= 3
+                                and (box_r - (scol + slen2)) >= 3
+                                and abs((scol - box_l) - (box_r - (scol + slen2))) <= 1
+                            ):
+                                align = "center"
+                                center_col = (box_l + box_r) * 0.5
                             elif (
                                 not is_combat
                                 and align == "left"
@@ -1695,6 +1839,7 @@ class MM2ScreenExtractor:
                             and any(on_graphic_grid[r][cc] for cc in range(scol, min(40, scol + slen2)))
                         )
                         box_l, box_r = _compartment_bounds(grid[r], scol, scol + slen2)
+                        row_is_gfx = row_is_gfx and box_l < 27  # the side panel's title sits on black, above the map
                         if align == "left" and hl_l < scol and hl_r > scol + slen2 and abs(scol - hl_l - (hl_r - scol - slen2)) <= 1:
                             # A title centered in its highlight box: repaint the whole box so no edge shows.
                             draw_col, draw_span, align = hl_l, hl_r - hl_l, "center"
@@ -1900,13 +2045,13 @@ class MM2ScreenExtractor:
         for d in directives:
             if d.get("align") == "leader_fill":
                 leader_rows.setdefault(d["row"], []).append(d["col"] + d["span_cols"])
-            elif d.get("rows", 1) == 1 and re.match(r"^[A-F1-8]\)\s*\S", d.get("src", "")):
+            elif ctx != "controls" and d.get("rows", 1) == 1 and re.match(r"^[A-F1-8]\)\s*\S", d.get("src", "")):
                 item_slot_rows.add(d["row"])
             elif d.get("rows", 1) == 1 and d["col"] >= 27 and d.get("src", "").strip().upper() in ("MAGIC", "FORCES", "LIGHT"):
                 protect_rows.add(d["row"])
         if leader_rows or item_slot_rows or protect_rows:
             for d in directives:
-                if d.get("rows", 1) != 1:
+                if d.get("rows", 1) != 1 or d.get("keep_align"):
                     continue
                 txt = d.get("text", "")
                 if re.fullmatch(r"\d{1,5}[%K]?", txt):
@@ -1921,6 +2066,7 @@ class MM2ScreenExtractor:
 
         if not is_combat:
             apply_layout_alignment(grid, directives)
+        self._mark_item_alignments(grid, directives)
 
         for icon in icons:
             if icon["text"] == "✓":
