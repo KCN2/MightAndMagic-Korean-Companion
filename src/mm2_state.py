@@ -382,6 +382,11 @@ MM2_EQUIP_STAT_KO = {
     11: "수면저항", 12: "독저항", 13: "산성저항", 14: "도적기술", 15: "방어(AC)",
 }
 
+MM2_USE_STAT_KO = {
+    0: "최대 HP", 1: "힘", 2: "속도", 3: "명중",
+    4: "성향", 5: "레벨", 6: "주문레벨", 7: "주문력",
+}
+
 
 def format_mm2_item_special(it, spells=None):
     """Format MM2 equip/use bonus into concise Korean text."""
@@ -399,7 +404,12 @@ def format_mm2_item_special(it, spells=None):
         else:
             parts.append(f"사용: 주문#{sp_idx + 1}")
     elif ub:
-        parts.append(f"사용: 효과#{ub}")
+        stat_ko = MM2_USE_STAT_KO.get((ub & 0x70) >> 4)
+        val = ub & 0x0F
+        if stat_ko and val:
+            parts.append(f"사용: {stat_ko}+{val}")
+        else:
+            parts.append(f"사용: 효과#{ub}")
     return " / ".join(parts) if parts else "-"
 
 
@@ -554,8 +564,10 @@ def read_mm2_events(mm2_dir):
     return out
 
 
-def _mm2_harm_reachable(script, state):
+def _mm2_harm_reachable(script, state, default_era=None):
     """Can this script reach a fight, damage or teleport? Tests that state cannot answer go both ways."""
+    if script and script[0] != 0x22 and default_era is not None and "era" in state and state["era"] != default_era:
+        return False
     todo, done = [(0, None)], set()
     while todo:
         pos, flag = todo.pop()
@@ -607,8 +619,22 @@ def mm2_event_state(snap):
     return {"era": snap["ds"][0x3CA - 0x380], "ds": snap["ds"], "awards": [ch["awards"] for ch in snap["party"]]}
 
 
-def mm2_event_inactive(scripts, state):
-    """True if a fight or trap tile can do nothing right now, though it could in another state."""
+def mm2_event_inactive(scripts, state, *, is_outdoor=False, kind="encounter"):
+    """True if an event tile cannot trigger right now (e.g. wrong century, or already dealt with)."""
+    if not scripts:
+        return False
+    if is_outdoor:
+        default_era = 9
+        has_era_gate = any(s and s[0] == 0x22 for s in scripts)
+        if not has_era_gate:
+            if "era" in state and state["era"] != default_era:
+                return True
+            if kind not in ("encounter", "trap"):
+                return False
+            return (any(_mm2_harm_reachable(s, {}) for s in scripts)
+                    and not any(_mm2_harm_reachable(s, state, default_era) for s in scripts))
+        return (any(_mm2_harm_reachable(s, {}) for s in scripts)
+                and not any(_mm2_harm_reachable(s, state, default_era) for s in scripts))
     return (any(_mm2_harm_reachable(s, {}) for s in scripts)
             and not any(_mm2_harm_reachable(s, state) for s in scripts))
 
@@ -637,21 +663,21 @@ def decode_mm2_facing(raw_byte):
 # Class trial each member must pass for the "+" (EVENTSI/O.DAT scripts that set rec[122] & 1).
 _MM2_CLASS_TRIALS = {
     "기사": "B-3 (5,14)에서 공포의 기사 처치",
-    "성기사": "C-3 금지된 숲 동굴 (8,8)에서 서리 드래곤 처치",
+    "성기사": "금지된 숲 동굴(C-3) (8,8)에서 서리 드래곤 처치",
     "궁수": "B-2 (11,2)에서 윌프리 남작 처치",
-    "성직자": "C-1 (10,15)에서 코락의 영혼을 얻어 C-2 코락의 동굴 (7,7) 관으로 가져가기",
-    "마법사": "B-3 악의 성 (3,10)의 이브머그와 B-4 선의 성 (12,5)의 예코프를 모두 풀어주기",
+    "성직자": "C-1 (10,15)에서 코락의 영혼을 얻어 코락의 동굴(C-2) (7,7) 관으로 가져가기",
+    "마법사": "악의 성(B-3) (3,10)의 이브머그와 선의 성(B-4) (12,5)의 예코프를 모두 풀어주기",
     "도적": "다른 직업의 시험에 동행하기",
-    "닌자": "D-4 여명의 동굴 (8,9)에서 던 암살",
+    "닌자": "여명의 동굴(D-4) (8,9)에서 던 암살",
     "야만인": "C-4 (0,15)에서 잔혹한 브루노 처치",
 }
 
 # (item id, name, where to get it)
 _MM2_ORB_PARTS = (
-    (251, "J-26 플럭서", "파인허스트 성 (7,6)"),
-    (252, "M-27 라디콘", "우드헤이븐 성 (2,11)"),
-    (253, "A-1 토딜러", "룩수스 왕궁 (0,6)"),
-    (254, "N-19 캐피터", "힐스톤 성 (3,13)"),
+    (251, "J-26 플럭서", "파인허스트 성(A-2) (7,6)"),
+    (252, "M-27 라디콘", "우드헤이븐 성(C-1) (2,11)"),
+    (253, "A-1 토딜러", "룩수스 왕궁(D-2) (0,6)"),
+    (254, "N-19 캐피터", "힐스톤 성(D-4) (3,13)"),
 )
 # (talon id, disc id, element, shrine, disc spot in Castle Xabran)
 _MM2_TALONS = (
@@ -668,12 +694,12 @@ def _mm2_kalohn_needs(party_items):
     if 223 not in party_items:
         parts = [f"{name} — {where}" for iid, name, where in _MM2_ORB_PARTS if iid not in party_items]
         lines += [f"· {p}" for p in parts]
-        lines.append("· 원소의 보주 — D-4 여명의 동굴 (10,15)" + (", 위 부품 필요" if parts else ", 부품 준비됨"))
+        lines.append("· 원소의 보주 — 여명의 동굴(D-4) (10,15)" + (", 위 부품 필요" if parts else ", 부품 준비됨"))
     for talon, disc, element, shrine, disc_at in _MM2_TALONS:
         if talon in party_items:
             continue
         if disc not in party_items:
-            lines.append(f"· {element}의 원반 — 자브란 성 {disc_at}, 9세기 C-2 (14,8)로 입장")
+            lines.append(f"· {element}의 원반 — 자브란 성(C-2) {disc_at}, 9세기 C-2 (14,8)로 입장")
         lines.append(f"· {element}의 발톱 — {element}의 차원 {shrine}, {element}의 원반 필요")
     return lines
 
@@ -740,7 +766,7 @@ def _mm2_condition(met, text, missing=""):
 
 def _mm2_crusader(party):
     return _mm2_condition(_mm2_skill_holder(party, 4), "파티에 십자군 기술 보유자",
-                          ", 툰다라 (2,14)에서 250골드에 습득")
+                          ", 툰다라(A-1) (2,14)에서 250골드에 습득")
 
 
 def _mm2_queen_ready(member):
@@ -754,7 +780,7 @@ def _mm2_arena_line(bits):
     return " · ".join(name for name, won in zip(_MM2_ARENAS, bits) if not won)
 
 
-_MM2_ARENAS = ("투기장(미들게이트)", "콜로세움(아틀란티움)", "몬스터 볼(샌드소바)")
+_MM2_ARENAS = ("투기장(미들게이트 C-2)", "콜로세움(아틀란티움 A-4)", "몬스터 볼(샌드소바 E-4)")
 
 
 def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items, party):
@@ -771,9 +797,9 @@ def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items, party)
     return [
         _mm2_quest("1. 직업 시험 · 이름 뒤 '+'",
                    plus, "'+' 획득",
-                   advancement, "D-2 파뷰 산 (7,0)의 배심원에게 보고" if advancement & 1 else trial,
+                   advancement, "파뷰 산(D-2) (7,0)의 배심원에게 보고" if advancement & 1 else trial,
                    True, f"의뢰를 받을 필요 없이 바로 도전 — {trial}\n"
-                         "해당 직업끼리만 가야 하며 도적은 동행 가능. 끝나면 D-2 파뷰 산 (7,0)에 보고"),
+                         "해당 직업끼리만 가야 하며 도적은 동행 가능. 끝나면 파뷰 산(D-2) (7,0)에 보고"),
         _mm2_quest("2. 검은 삼관왕",
                    crowns == 3, "투기장 · 몬스터 볼 · 콜로세움 승리",
                    crowns, f"검정 {crowns}/3 — {_mm2_arena_line([arena & b for b in (2, 4, 8)])}",
@@ -782,14 +808,14 @@ def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items, party)
                    met_queen, "선택받은 자로 임명됨",
                    False, "",
                    not not_ready,
-                   "D-2 룩수스 왕궁 (7,13) 왕좌로 가기\n"
+                   "룩수스 왕궁(D-2) (7,13) 왕좌로 가기\n"
                    + _mm2_condition(not not_ready, "고용병을 포함한 파티 전원이 '+'와 검은 삼관왕 보유",
                                     f" ({', '.join(not_ready)})") + "\n"
                    "왕궁 입구는 D-2 (14,14), 성 열쇠가 없으면 경비병과 전투"),
         _mm2_quest("4. 피바디 경의 하인 셔먼",
-                   q2 & 0x0200, "파인허스트 성 (2,5)의 타임머신 사용 가능",
+                   q2 & 0x0200, "파인허스트 성(A-2) (2,5)의 타임머신 사용 가능",
                    q2 & 0x0100, "B-4 (10,1)에서 아마존을 물리친 뒤, 여관에서 셔먼을 고용해 피바디 경에게 데려가기",
-                   _mm2_skill_holder(party, 4), "A-2 파인허스트 성 (4,3)의 피바디 경에게 말 걸기\n"
+                   _mm2_skill_holder(party, 4), "파인허스트 성(A-2) (4,3)의 피바디 경에게 말 걸기\n"
                                                 f"{_mm2_crusader(party)}\n성 입구는 A-2 (1,1)"),
         _mm2_quest("5. 칼론 왕과 메가 드래곤",
                    saved_king, "9세기의 칼론 왕을 구함",
@@ -797,9 +823,9 @@ def _mm2_main_quests(member, advancement, guilds, arena, q2, party_items, party)
                    False, "라만다 여왕을 알현하면 시작 (3번), 이동에는 타임머신 필요 (4번)"),
         _mm2_quest("6. 사각 호수의 비밀",
                    q2 & 0x08, "크론을 구함",
-                   q2 & 0x20, "C-2 (10,7)의 사각 호수 동굴로 들어가 (0,15)에서 셸템 처치\n"
+                   q2 & 0x20, "사각 호수 동굴(C-2) (10,7)로 들어가 (0,15)에서 셸템 처치\n"
                               "암호 WAFE 입력 후 암호문 풀기",
-                   saved_king, "칼론 왕을 구한 뒤 10세기 룩수스 왕궁 (7,13) 왕좌로 돌아가기"),
+                   saved_king, "칼론 왕을 구한 뒤 10세기 룩수스 왕궁(D-2) (7,13) 왕좌로 돌아가기"),
     ]
 
 
@@ -815,11 +841,11 @@ _MM2_ENVOYS = (  # rec[124] bit, name, where it waits
     (0x20, "미끄러지는 사절", "E-3 (5,6)"),
 )
 _MM2_GUILDS = (  # rec[121] bit
-    (0x02, "미들게이트 (1,12) 20골드"),
-    (0x04, "아틀란티움 (11,7) 50,000골드"),
-    (0x08, "툰다라 (9,7) 2,000골드"),
-    (0x10, "불카니아 (3,7) 10,000골드"),
-    (0x20, "샌드소바 (0,12) 200골드"),
+    (0x02, "미들게이트(C-2) (1,12) 20골드"),
+    (0x04, "아틀란티움(A-4) (11,7) 50,000골드"),
+    (0x08, "툰다라(A-1) (9,7) 2,000골드"),
+    (0x10, "불카니아(E-1) (3,7) 10,000골드"),
+    (0x20, "샌드소바(E-4) (0,12) 200골드"),
 )
 
 
@@ -830,7 +856,7 @@ def _mm2_royal_quests(awards, party_items, item_names_ko, party):
     big = lord & 0x04
     swords = [f"· {n} — {w}" for i, n, w in _MM2_SWORDS if i not in party_items]
     envoys = [f"· {n} — {w}" for bit, n, w in _MM2_ENVOYS if not lord & bit]
-    hoardall_at, slayer_at = "우드헤이븐 성 (9,11)의 호달 경", "힐스톤 성 (5,2)의 슬레이어 경"
+    hoardall_at, slayer_at = "우드헤이븐 성(C-1) (9,11)의 호달 경", "힐스톤 성(D-4) (5,2)의 슬레이어 경"
     if slayer:
         errand_now = f"{slayer_at}에게 보고" if lord & 0x02 else "지정한 몬스터를 처치한 뒤 " + slayer_at + "에게 보고"
     else:
@@ -845,19 +871,19 @@ def _mm2_royal_quests(awards, party_items, item_names_ko, party):
     return [
         _mm2_quest("호달 경 · 세 자루의 검", lord & 0x08, "경험치 100,000 획득",
                    big and not slayer, "\n".join(["남은 검:"] + swords) if swords else f"{hoardall_at}에게 보고",
-                   free, f"C-1 {hoardall_at}에게서 D번 의뢰 선택\n{crusader}{busy}\n"
+                   free, f"{hoardall_at}에게서 D번 의뢰 선택\n{crusader}{busy}\n"
                          "성 입구는 C-1 (3,14)"),
         _mm2_quest("슬레이어 경 · 세 괴수", lord & 0x10, "경험치 1,000,000 획득",
                    big and slayer, "\n".join(["남은 괴수:"] + envoys) if envoys else f"{slayer_at}에게 보고",
-                   free, f"D-4 {slayer_at}에게서 D번 의뢰 선택\n{crusader}{busy}\n"
+                   free, f"{slayer_at}에게서 D번 의뢰 선택\n{crusader}{busy}\n"
                          "성 입구는 D-4 (13,1)"),
         _mm2_quest("영주의 심부름 (반복 가능)", False, "", errand, errand_now,
                    free, f"호달 경은 아이템, 슬레이어 경은 몬스터 처치 — A~C번 의뢰 선택\n{crusader}{busy}"),
         _mm2_quest("머레이 · 던 처치", story & 0x80, "100,000골드 획득",
-                   story & 0x40, "B-4 머레이의 동굴 (1,8)로 돌아가 보고" if visit & 0x20
-                   else "D-4 여명의 동굴 (8,9)에서 던 처치",
+                   story & 0x40, "머레이의 동굴(B-4) (1,8)로 돌아가 보고" if visit & 0x20
+                   else "여명의 동굴(D-4) (8,9)에서 던 처치",
                    hero and strong and not hirelings, "\n".join((
-                       "B-4 (2,2) 머레이의 동굴 (1,8)의 머레이에게 말 걸기",
+                       "머레이의 동굴(B-4) (1,8)의 머레이에게 말 걸기 (입구 B-4 2,2)",
                        _mm2_condition(hero, "파티에 영웅 기술 보유자"),
                        _mm2_condition(strong, "첫 번째 캐릭터의 힘 40 이상", f" ({party[0]['name']})"),
                        _mm2_condition(not hirelings, "고용병 없음", f" ({', '.join(hirelings)})")))),
@@ -872,9 +898,9 @@ def _mm2_side_quests(awards, party_items, party):
     crowns = [
         ([arena[i] & b for b in bits], color, ticket, prize)
         for i, bits, color, ticket, prize in (
-            (0, (0x01, 0x02, 0x04), "초록", "초록 열쇠 미들게이트 (1,8)", "우드헤이븐 성 (10,6)"),
-            (0, (0x08, 0x10, 0x20), "노랑", "노랑 열쇠 샌드소바 (6,2)", "파인허스트 성 (13,3)"),
-            (1, (0x20, 0x40, 0x01), "빨강", "빨강 열쇠 불카니아 (0,8)", "힐스톤 성 (11,4)"),
+            (0, (0x01, 0x02, 0x04), "초록", "초록 열쇠 미들게이트(C-2) (1,8)", "우드헤이븐 성(C-1) (10,6)"),
+            (0, (0x08, 0x10, 0x20), "노랑", "노랑 열쇠 샌드소바(E-4) (6,2)", "파인허스트 성(A-2) (13,3)"),
+            (1, (0x20, 0x40, 0x01), "빨강", "빨강 열쇠 불카니아(E-1) (0,8)", "힐스톤 성(D-4) (11,4)"),
         )
     ]
     haart_needs = []
@@ -885,21 +911,21 @@ def _mm2_side_quests(awards, party_items, party):
     return [
         _mm2_quest("노르돈 · 황금 성배", town & 0x12 and not town & 0x01,  # 0x10 (sons freed) clears 0x02
                    "경험치 2,000 · 매의 눈 주문 획득",
-                   town & 0x01, "미들게이트 (10,2)의 노르돈에게 보고" if 224 in party_items
-                   else "미들게이트 지하 동굴 (0,7)에서 황금 성배 찾기",
-                   True, "미들게이트 (10,2)의 노르돈에게 말 걸기"),
+                   town & 0x01, "미들게이트(C-2) (10,2)의 노르돈에게 보고" if 224 in party_items
+                   else "미들게이트 지하 동굴(C-2) (0,7)에서 황금 성배 찾기",
+                   True, "미들게이트(C-2) (10,2)의 노르돈에게 말 걸기"),
         _mm2_quest("노르돈나 · 납치된 두 아들", town & 0x10, "드로그와 하이론 경 고용 가능",
-                   town & 0x0C, "미들게이트 (1,2)의 노르돈나에게 보고" if town & 0x08
-                   else "미들게이트 지하 동굴 (0,15)에서 드로그와 하이론 경 구출",
-                   town & 0x02, "노르돈의 의뢰를 마친 뒤 미들게이트 (1,2)의 노르돈나에게 말 걸기"),
-        _mm2_quest("성 열쇠", 213 in party_items, "성 열쇠 보유 — 네 성과 자브란 성 입장 가능",
-                   212 in party_items, "철 파딩 동전을 가지고 미들게이트 (15,15) 펠데카브 분수에 동전 던지기",
+                   town & 0x0C, "미들게이트(C-2) (1,2)의 노르돈나에게 보고" if town & 0x08
+                   else "미들게이트 지하 동굴(C-2) (0,15)에서 드로그와 하이론 경 구출",
+                   town & 0x02, "노르돈의 의뢰를 마친 뒤 미들게이트(C-2) (1,2)의 노르돈나에게 말 걸기"),
+        _mm2_quest("성 열쇠", 213 in party_items, "성 열쇠 보유 — 네 성과 자브란 성(C-2) 입장 가능",
+                   212 in party_items, "철 파딩 동전을 가지고 미들게이트(C-2) (15,15) 펠데카브 분수에 동전 던지기",
                    True, "다섯 마을의 사원에 모두 기부해 철 파딩 동전 받기"),
         # Both rewards clear their own flags, so the game keeps no record of completion.
         _mm2_quest("장로 드루이드 · 호르바스 (반복 가능)", False, "",
-                   druid & 0x08, "드루이드의 동굴 (15,14)의 장로 드루이드에게 보고" if druid & 0x04
-                   else "드루이드의 동굴 (1,5)에서 호르바스 처치",
-                   True, "C-3 드루이드의 동굴 (15,14)의 장로 드루이드에게 말 걸기\n"
+                   druid & 0x08, "드루이드의 동굴(C-3) (15,14)의 장로 드루이드에게 보고" if druid & 0x04
+                   else "드루이드의 동굴(C-3) (1,5)에서 호르바스 처치",
+                   True, "드루이드의 동굴(C-3) (15,14)의 장로 드루이드에게 말 걸기\n"
                          "동굴 입구는 C-3 (1,6). 보상은 신의 개입 주문(C9-1)"),
         _mm2_quest("하트 경 · 가문의 유품 (반복 가능)", False, "",
                    druid & 0x10, "\n".join(["남은 유품:"] + haart_needs) if haart_needs
@@ -923,32 +949,32 @@ def _mm2_side_quests(awards, party_items, party):
         _mm2_quest("머레이 휴양섬 유람선 (반복 가능)", False, "",
                    visit & 0x1C, "B-4 (2,3) 온천에서 목욕하면 5년 젊어짐" if visit & 0x10
                    else "유람선에 탑승 중" if visit & 0x08 else "C-3 (7,9)에서 유람선 탑승",
-                   True, "미들게이트 (14,8)의 여행사 조앤에게서 5,000골드에 승선권 구입"),
+                   True, "미들게이트(C-2) (14,8)의 여행사 조앤에게서 5,000골드에 승선권 구입"),
         _mm2_quest("서커스 우승 준비", visit & 0x02, "140~170일에 B-2 (14,4) 서커스에서 능력치 획득 가능",
                    visit & 0x01, "E-3 (10,12) 연못에서 목욕하기",
                    True, "D-3 (7,13)의 미친 노인에게 큐피 인형 주기\n"
-                         "큐피 인형은 우드헤이븐 성 물건 더미나 140~170일 B-2 (14,4) 서커스에서 획득"),
+                         "큐피 인형은 우드헤이븐 성(C-1) 물건 더미나 140~170일 B-2 (14,4) 서커스에서 획득"),
     ]
 
 
 # (first hireling, second or None, how to win them over): roster slots 24+n, unlocked by DS:3F6+n.
 # Places follow the event scripts and the game's own list in Castle Xabran's Hireling Hall.
 _MM2_HIRELINGS = (
-    (0, 1, "노르돈의 의뢰를 마치고 노르돈나의 의뢰를 받아 미들게이트 지하 (0,15)에서 구출"),
-    (2, None, "샌드소바 주점 A번 특선 요리를 먹고 샌드소바 (4,10) 방문"),
-    (3, 4, "불카니아 주점 B번 특선 요리(튀긴 트롤 간)를 먹고 불카니아 (4,2)의 전투에서 승리"),
-    (5, 6, "아틀란티움 (0,14)에 갇힌 두 사람 구출"),
-    (7, 8, "불카니아 지하 (1,14)에서 수갑을 풀어 주기"),
-    (9, 10, "툰다라 (15,10) 설인의 식료품 저장고에서 구출"),
-    (11, 12, "D-4 힐스톤 성 (8,4)의 두 죄수 풀어 주기"),
+    (0, 1, "노르돈의 의뢰를 마치고 노르돈나의 의뢰를 받아 미들게이트 지하(C-2) (0,15)에서 구출"),
+    (2, None, "샌드소바(E-4) 주점 A번 특선 요리를 먹고 샌드소바(E-4) (4,10) 방문"),
+    (3, 4, "불카니아(E-1) 주점 B번 특선 요리(튀긴 트롤 간)를 먹고 불카니아(E-1) (4,2)의 전투에서 승리"),
+    (5, 6, "아틀란티움(A-4) (0,14)에 갇힌 두 사람 구출"),
+    (7, 8, "불카니아 지하(E-1) (1,14)에서 수갑을 풀어 주기"),
+    (9, 10, "툰다라(A-1) (15,10) 설인의 식료품 저장고에서 구출"),
+    (11, 12, "힐스톤 성(D-4) (8,4)의 두 죄수 풀어 주기"),
     (13, 14, "D-1 (14,1)의 오크 보조르크 일당 처치"),
     (15, 16, "B-4 (10,1)의 아마존 처치"),
     (17, 18, "A-3 (8,1)에서 만나기"),
-    (19, 20, "A-2 사라킨의 광산 (7,2)에서 구출"),
-    (21, 22, "D-4 여명의 동굴 (4,11)에서 구출"),
+    (19, 20, "사라킨의 광산(A-2) (7,2)에서 구출"),
+    (21, 22, "여명의 동굴(D-4) (4,11)에서 구출"),
     (23, None, "D-3 (1,14)의 리치 군주 처치"),
 )
-_MM2_INNS = ("미들게이트", "아틀란티움", "툰다라", "불카니아", "샌드소바")
+_MM2_INNS = ("미들게이트(C-2)", "아틀란티움(A-4)", "툰다라(A-1)", "불카니아(E-1)", "샌드소바(E-4)")
 
 
 def _mm2_hireling_section(snap, party):
@@ -958,11 +984,11 @@ def _mm2_hireling_section(snap, party):
     left = {}
     sons = _mm2_party_bits(party, 5)
     if sons & 0x0C:
-        left[0] = "미들게이트 (1,2)의 노르돈나에게 보고" if sons & 0x08 else "미들게이트 지하 (0,15)에서 구출"
+        left[0] = "미들게이트(C-2) (1,2)의 노르돈나에게 보고" if sons & 0x08 else "미들게이트 지하(C-2) (0,15)에서 구출"
     if _mm2_party_bits(party, 0) & 0x08:
-        left[2] = "특선 요리를 먹음 — 샌드소바 (4,10) 방문"
+        left[2] = "특선 요리를 먹음 — 샌드소바(E-4) (4,10) 방문"
     if _mm2_party_bits(party, 1) & 0x04:
-        left[3] = "특선 요리를 먹음 — 불카니아 (4,2)의 전투에서 승리"
+        left[3] = "특선 요리를 먹음 — 불카니아(E-1) (4,2)의 전투에서 승리"
     items = []
     for first, second, how in _MM2_HIRELINGS:
         pair = [n for n in (first, second) if n is not None and roster[n]]

@@ -163,7 +163,7 @@ _RE_SLOT_STAT_KV = re.compile(r"^([1-6])\s+(FOOD|GOLD|GEMS|HP|SP|AC|EXP|LEVEL)=\
 _RE_COND_KV = re.compile(r"^COND=\s*(.+)$")
 _RE_CHAR_HDR = re.compile(
     r"^:\s*(M|F)\s+(GOOD|NEUT|EVIL)\s+(HUMAN|ELF|DWARF|GNOME|H-ORC|HALF-ORC)"
-    r"(?:\s+(KNIGHT|PALADIN|ARCHER|CLERIC|SORCERER|ROBBER|NINJA|BARBARIAN))?$"
+    r"(?:\s+(KNIGHT|PALADIN|ARCHER|CLERIC|SORCERER|ROBBER|NINJA|BARBARIAN)(\+?))?$"  # MM2 adds "+", see _RE_MM2_CHAR_HDR
 )
 _RE_FIGHT_WHICH = re.compile(r"^FIGHT WHICH 'A'-'([A-Z])'\??$")
 _RE_SHOOT_WHICH = re.compile(r"^SHOOT WHICH 'A'-'([A-Z])'\??$")
@@ -437,7 +437,7 @@ _RE_MM2_DISK_DRIVE = re.compile(r"^D\s*-\s*DISK\s*(\d+)\s*-\s*DRIVE(?:\s+([A-Z])
 _RE_MM2_CHAR_HDR = re.compile(
     r"^((?:[A-X1-8]\)\s*)?[^:]+?)\s*:\s*(M|F)\s+(GOOD|NEUT|EVIL)\s+"
     r"(HUMAN|ELF|DWARF|GNOME|H-ORC|HALF-ORC)"
-    r"(?:\s+(KNIGHT|PALADIN|ARCHER|CLERIC|SORCERER|ROBBER|NINJA|BARBARIAN))?$"
+    r"(?:\s+(KNIGHT|PALADIN|ARCHER|CLERIC|SORCERER|ROBBER|NINJA|BARBARIAN)(\+?))?$"  # "+": rec[121] bit 0x80
 )
 _RE_MM2_THIEVERY = re.compile(r"^THIEVERY\s*=?\s*(\d+)%$")
 _RE_MM2_TOWN_HDR = re.compile(r"^\(([1-5])\s*-\s*([A-Z]+)\)$")
@@ -574,6 +574,11 @@ class DictionaryManager:
                 for sp in self.spells
                 if sp.get("name_en") and sp.get("name_ko")
             }
+            self.spells_by_code = {
+                ("S" if sp.get("school") == "마법사" else "C", sp["level"], sp["number"]): sp["name_ko"]
+                for sp in self.spells
+                if sp.get("level") and sp.get("number") and sp.get("name_ko")
+            }
             self.maps = data.get("maps", [])
             self.map_hints = data.get("map_hints", {})
         hints_path = resource_path(f"{game_id}_map_event_hints.json")
@@ -586,6 +591,7 @@ class DictionaryManager:
         self.hashed_exact = {}
         self.hashed_compact = {}
         self.hashed_templates = {}
+        self.hashed_walls = {}
         self.reload_hashed_if_changed()
 
     def reload_hashed_if_changed(self):
@@ -601,10 +607,10 @@ class DictionaryManager:
             return False
         if not isinstance(hdata, dict):
             return False
-        tables = tuple(hdata.get(name, {}) for name in ("exact", "compact", "templates"))
+        tables = tuple(hdata.get(name, {}) for name in ("exact", "compact", "templates", "walls"))
         if not all(isinstance(table, dict) for table in tables):
             return False
-        self.hashed_exact, self.hashed_compact, self.hashed_templates = tables
+        self.hashed_exact, self.hashed_compact, self.hashed_templates, self.hashed_walls = tables
         self._hashed_mtime = mtime
         return True
 
@@ -711,7 +717,7 @@ class DictionaryManager:
             al = _ALIGN_KO[m.group(2)]
             rc = _RACE_KO[m.group(3)]
             job = m.group(4)
-            return f": {sx} {al} {rc}" + (f" {_CLASS_KO[job]}" if job else "")
+            return f": {sx} {al} {rc}" + (f" {_CLASS_KO[job]}{m.group(5)}" if job else "")
         m = _RE_FIGHT_WHICH.match(norm)
         if m:
             return f"공격 대상 'A'-'{m.group(1)}'?"
@@ -1185,9 +1191,23 @@ class DictionaryManager:
             return f"4) 지연 속도 {m.group(1)}"
         m = _RE_MM2_ID_KV.match(norm)
         if m:
-            lbl = {"IDENTIFY": "감정", "CLASS RATING(S)": "직업 등급", "EQUIPABLE": "장착 가능", "USE ITEM": "사용 효과"}[m.group(1)]
+            key = m.group(1)
+            lbl = {"IDENTIFY": "감정", "CLASS RATING(S)": "장착 직업", "EQUIPABLE": "장착 가능", "USE ITEM": "사용 효과"}[key]
             val = m.group(2).strip()
-            val_ko = self.items.get(val) or self.spells_by_en.get(val) or self.ui.get(val) or val
+            if key == "IDENTIFY":
+                val_ko = self._item_ko(val) or self.items.get(val) or self.ui.get(val) or val
+            elif key == "CLASS RATING(S)":
+                if val == "( CLASSLESS )":
+                    val_ko = "( 제한 없음 )"
+                else:
+                    codes = [c.strip() for c in val.split(",") if c.strip()]
+                    if codes and all(c in _MM2_CLS_CHAR_KO for c in codes):
+                        sep = ", " if len(codes) <= 4 else ","
+                        val_ko = sep.join(_MM2_CLS_CHAR_KO[c] for c in codes)
+                    else:
+                        val_ko = self.ui.get(val) or val
+            else:
+                val_ko = self.ui.get(val) or self.spells_by_en.get(val) or self._item_ko(val) or val
             return f"{lbl} - {val_ko}"
         m = _RE_MM2_ID_EQ.match(norm)
         if m:
@@ -1198,6 +1218,13 @@ class DictionaryManager:
             return f"피해량 = {m.group(1)}"
         m = _RE_MM2_ID_SPNUM.match(norm)
         if m:
+            ms = re.fullmatch(r"([CS])\s*(\d+)-(\d+)", m.group(1))
+            if ms:
+                school_ch, lv, num = ms.group(1), int(ms.group(2)), int(ms.group(3))
+                sp_ko = self.spells_by_code.get((school_ch, lv, num))
+                school_ko = "마법사" if school_ch == "S" else "성직자"
+                if sp_ko:
+                    return f"{school_ko} {lv}-{num} ({sp_ko})"
             return f"주문 번호 {m.group(1)}"
         m = _RE_MM2_MON_PAREN.match(norm)
         if m:
@@ -1263,7 +1290,7 @@ class DictionaryManager:
             al = _ALIGN_KO[m.group(3)]
             rc = _RACE_KO[m.group(4)]
             job = m.group(5)
-            return f"{m.group(1).strip()}: {sx} {al} {rc}" + (f" {_CLASS_KO[job]}" if job else "")
+            return f"{m.group(1).strip()}: {sx} {al} {rc}" + (f" {_CLASS_KO[job]}{m.group(6)}" if job else "")
         m = _RE_MM2_THIEVERY.match(norm)
         if m:
             return f"도적기술 {m.group(1)}%"

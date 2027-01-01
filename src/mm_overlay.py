@@ -53,6 +53,7 @@ from mm1_state import (
     spell_school_for_class,
 )
 from mm2_state import (
+    MM2_OUTDOOR_MAPS,
     MM2State,
     build_mm2_quest_sections,
     can_cast_mm2_spell,
@@ -855,7 +856,12 @@ class MMCompanionApp:
         )
         extra = f" · 번역 {self.last_directive_count}건" if self.overlay_active else ""
         self.status_lbl.config(text=f"연결됨: {self.active_game.upper()} ({mode}{extra})", fg="#68D391")
-        self.loc_lbl.config(text=f"{mname}  ({snap['x']}, {snap['y']}) {f_lbl}")
+        era_suffix = ""
+        if self.active_game == "mm2":
+            era = mm2_event_state(snap).get("era", 9)
+            if era != 9:
+                era_suffix = f" · {era + 1}세기"
+        self.loc_lbl.config(text=f"{mname}  ({snap['x']}, {snap['y']}) {f_lbl}{era_suffix}")
 
         self.party_txt.config(state="normal")
         self.party_txt.delete("1.0", "end")
@@ -1224,13 +1230,17 @@ class MMCompanionApp:
     def _restore_open_popups(self):
         to_open = list(self.settings.get("open_popups", []))
         spec_map = {key: (attr, cb) for key, attr, cb in self._popup_specs()}
-        for key in to_open:
-            if key not in spec_map:
-                continue
-            attr, cb = spec_map[key]
-            win = getattr(self, attr, None)
-            if not (win and win.winfo_exists()):
-                cb()
+        self._restoring_popups = True
+        try:
+            for key in to_open:
+                if key not in spec_map:
+                    continue
+                attr, cb = spec_map[key]
+                win = getattr(self, attr, None)
+                if not (win and win.winfo_exists()):
+                    cb()
+        finally:
+            self._restoring_popups = False
 
     def _snap_companion_to_dosbox(self):
         self._sync_all_z_orders()
@@ -2006,10 +2016,14 @@ class MMCompanionApp:
                 flags.append(f"{name} ({need})" if need else name)
         if game == "mm3":
             at = 0  # MM3 attributes do not use MM1's danger/anti-magic bits.
-        if kind_ko and (kind != "npc" or not hint):
+        if kind_ko and (kind not in ("npc", "minor") or not hint):
             flags.append(kind_ko)
         if self._event_inactive(mdata, gx, gy, kind):
-            flags.append("현재 비활성")
+            if game == "mm2" and terrain:
+                era = mm2_event_state(getattr(self, "_map_snap", None)).get("era", 9)
+                flags.append(f"현재 비활성 ({era + 1}세기)" if era != 9 else "현재 비활성")
+            else:
+                flags.append("현재 비활성")
         if terrain:
             walls = {}
         elif getattr(self, "active_game", "mm1") == "mm3":
@@ -2026,7 +2040,7 @@ class MMCompanionApp:
             flags.append("마법무효")
         if at & BEHAV_DANGEROUS:
             flags.append("휴식 불가" if getattr(self, "active_game", "mm1") == "mm2" else "위험")
-        if not hint and (at & BEHAV_ENCOUNTER or kind == "npc"):
+        if not hint and (at & BEHAV_ENCOUNTER or kind in ("npc", "stat", "quest", "device")):
             flags.append("상세 조건 미확인")
         if hint:
             flags.append(hint)
@@ -2093,14 +2107,21 @@ class MMCompanionApp:
             )
 
     def _event_inactive(self, mdata, gx, gy, kind):
-        """MM2 fight/trap that is already dealt with, or whose condition (theft, lever, era...) is not met."""
-        if kind not in ("encounter", "trap") or getattr(self, "active_game", "mm1") != "mm2":
+        """MM2 event that is already dealt with, or whose condition (century, theft, lever...) is not met."""
+        if getattr(self, "active_game", "mm1") != "mm2":
+            return False
+        is_outdoor = mdata.get("index") in MM2_OUTDOOR_MAPS
+        if not is_outdoor and kind not in ("encounter", "trap"):
             return False
         snap, idx = getattr(self, "_map_snap", None), gy * 16 + gx
-        if (snap and snap["map_index"] == mdata["index"] and snap.get("live_appearance") == mdata["appearance"]
+        if (kind in ("encounter", "trap") and snap and snap["map_index"] == mdata["index"]
+                and snap.get("live_appearance") == mdata["appearance"]
                 and mdata["attributes"][idx] & ~snap["live_attributes"][idx] & BEHAV_ENCOUNTER):
             return True  # the game clears the event bit of the loaded map once the event is over
-        return mm2_event_inactive(mdata["events"].get(f"{gx},{gy}", ()), mm2_event_state(snap))
+        return mm2_event_inactive(
+            mdata["events"].get(f"{gx},{gy}", ()), mm2_event_state(snap),
+            is_outdoor=is_outdoor, kind=kind,
+        )
 
     @staticmethod
     def _fade_items_above(c, below, background):
@@ -2273,8 +2294,35 @@ class MMCompanionApp:
             sr = max(3.0, cell * 0.24)
             c.create_rectangle(cx - sr * 0.85, cy - sr * 0.7, cx + sr * 0.85, cy - sr * 0.1, fill="#596575", outline="")
             c.create_line(cx, cy - sr * 0.1, cx, cy + sr * 0.85, fill="#596575", width=max(1.5, sr * 0.32))
+        elif kind == "stat":
+            # Bright green plus: a permanent gain is worth a detour
+            a, b = r * 0.9, r * 0.32
+            c.create_polygon(cx - b, cy - a, cx + b, cy - a, cx + b, cy - b, cx + a, cy - b, cx + a, cy + b, cx + b, cy + b,
+                             cx + b, cy + a, cx - b, cy + a, cx - b, cy + b, cx - a, cy + b, cx - a, cy - b, cx - b, cy - b,
+                             fill="#4ADE80", outline="#0F172A")
+        elif kind == "quest":
+            # Bright yellow exclamation mark
+            c.create_polygon(cx - r * 0.34, cy - r * 0.95, cx + r * 0.34, cy - r * 0.95, cx + r * 0.16, cy + r * 0.3,
+                             cx - r * 0.16, cy + r * 0.3, fill="#FACC15", outline="#0F172A")
+            c.create_oval(cx - r * 0.27, cy + r * 0.45, cx + r * 0.27, cy + r * 0.98, fill="#FACC15", outline="#0F172A")
+        elif kind == "learn":
+            # Muted blue open book
+            for side in (-1, 1):
+                c.create_polygon(cx, cy - r * 0.4, cx + side * r * 0.95, cy - r * 0.7, cx + side * r * 0.95, cy + r * 0.45,
+                                 cx, cy + r * 0.75, fill="#5B8DD0", outline="#0F172A")
+        elif kind == "device":
+            # Gray gear
+            pts = []
+            for i in range(32):
+                a, d = math.pi * i / 16, r * (0.95 if i % 4 < 2 else 0.68)
+                pts += [cx + d * math.cos(a), cy + d * math.sin(a)]
+            c.create_polygon(*pts, fill="#8B95A3", outline="#0F172A")
+            c.create_oval(cx - r * 0.25, cy - r * 0.25, cx + r * 0.25, cy + r * 0.25, fill="#0F172A", outline="")
+        elif kind == "minor":
+            d = max(1.0, cell * 0.06)
+            c.create_oval(cx - d, cy - d, cx + d, cy + d, fill="#596575", outline="")
         else:
-            # Muted violet diamond for NPC/special event
+            # Muted violet diamond for other special events
             nr = max(3.0, cell * 0.24)
             c.create_polygon(cx, cy - nr, cx + nr, cy, cx, cy + nr, cx - nr, cy, fill="#735B8A", outline="#0F172A")
 
@@ -2302,6 +2350,12 @@ class MMCompanionApp:
         w = max(200, c.winfo_width())
         h = max(200, c.winfo_height())
         gid_cur = getattr(self, "active_game", "mm1")
+        if gid_cur == "mm2" and snap:
+            era = mm2_event_state(snap).get("era", 9)
+            self.map_win.title(f"MM2 미궁 지도 (F1) · {era + 1}세기" if era != 9 else "MM2 미궁 지도 (F1)")
+            if era != getattr(self, "_map_last_era", None):
+                self._map_last_era = era
+                moved = True
         neighbor_fn = (
             surface_map_neighbors_mm3 if gid_cur == "mm3"
             else (surface_map_neighbors_mm2 if gid_cur == "mm2" else surface_map_neighbors)
@@ -2860,7 +2914,26 @@ class MMCompanionApp:
         search_entry.bind("<Escape>", lambda _e: (search_var.set(""), "break") if search_var.get() else None)
         self.item_win.bind("<Control-f>", lambda _e: (search_entry.focus_set(), search_entry.select_range(0, "end"), "break"))
         self._item_search_var = search_var
+        self._item_search_entry = search_entry
         self._item_tab_records = tab_records
+
+        force_focus = not getattr(self, "_restoring_popups", False)
+        search_entry.focus_set()
+
+        def _focus_search():
+            if not (self.item_win and self.item_win.winfo_exists() and search_entry.winfo_exists()):
+                return
+            if force_focus:
+                self.item_win.lift()
+                try:
+                    user32.SetForegroundWindow(user32.GetAncestor(self.item_win.winfo_id(), GA_ROOT))
+                except Exception:
+                    pass
+                search_entry.focus_force()
+            else:
+                search_entry.focus_set()
+
+        self.item_win.after_idle(_focus_search)
 
     def toggle_quests(self):
         if self.quest_win and self.quest_win.winfo_exists():

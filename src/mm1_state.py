@@ -199,14 +199,14 @@ def parse_character(rec):
 
 MM1_LORD_QUESTS = (
     ("아이언피스트 경", (
-        "까마귀 숲의 요새 찾기", "킬번 경 찾기", "포트스미스의 비밀 밝히기",
+        "까마귀 숲의 요새 찾기", "킬번 경 찾기", "포트스미스(B-3)의 비밀 밝히기",
         "해적들의 비밀 만 찾기", "졸리 레이븐 호의 난파선 찾기",
         "해적 유령선 아나키스트 호 격파", "까마귀 숲의 요새 정복",
     )),
     ("인스펙트론 영주", (
         "전율의 숲에서 고대 유적 찾기", "블라이스 봉우리 방문 후 보고",
-        "사막 상인의 물품 견본 가져오기", "더스크 지하에서 오크자르의 성소 찾기",
-        "드라가듄의 전설의 샘 찾기", "루비의 수수께끼 풀기", "마법의 숲 요새 정복",
+        "사막 상인의 물품 견본 가져오기", "더스크 지하(E-1)에서 오크자르의 성소 찾기",
+        "드라가듄(E-1)의 전설의 샘 찾기", "루비의 수수께끼 풀기", "마법의 숲 요새(B-3) 정복",
     )),
     ("해커 영주", (
         "마늘 가져오기", "투구꽃 가져오기", "벨라돈나 가져오기",
@@ -277,7 +277,7 @@ def lord_quest_log(member, party_items=frozenset()):
     ])
 
 
-MM1_PRISONERS = ("드라가둔 성", "둠 성", "알라마르 성", "화이트 울프 성", "블랙리지 북성", "블랙리지 남성")
+MM1_PRISONERS = ("드라가둔 성(E-1)", "둠 성(A-1)", "알라마르 성(E-3)", "화이트 울프 성(B-3)", "블랙리지 북성(B-1)", "블랙리지 남성(B-1)")
 MM1_BEASTS = ((1, "거대 바다 야수"), (2, "전갈"), (4, "날개 달린 야수"), (8, "암흑 기수"))
 MM1_CLERIC_STATS = ("체질", "신앙", "지능", "힘", "명중", "속도", "행운")
 MM1_GONG_TONE_NAMES = ("큰 음색", "날카로운 음색", "부드러운 음색")
@@ -307,20 +307,20 @@ def courier_objective(flags, astral, sign, party_items=frozenset()):
             tail += f" · 핵심 아이템 미확보: {', '.join(missing)}" if missing else " · 핵심 아이템 확보"
         return f"아스트랄 프로젝터 방문 ({seen}/5){sheltem}{tail}"
     if flags & 0x40:
-        return "요새의 개 석상 비밀 밝히기"
+        return "전사의 요새(B-2) 개 석상 비밀 밝히기"
     if flags & 0x20:
-        return "루비 호루라기로 요새 들어가기"
+        return "루비 호루라기로 전사의 요새(B-2) 들어가기"
     if flags & 0x18 == 0x18:
         return "두 형제의 단서를 조합해 루비 호루라기 찾기"
     if flags & 0x10:
-        return "알가리에서 좀의 단서 찾기"
+        return "알가리(D-4)에서 좀의 단서 찾기"
     if flags & 0x08:
-        return "포트스미스에서 잠의 단서 찾기"
+        return "포트스미스(B-3)에서 잠의 단서 찾기"
     if flags & 0x04:
-        return "포트스미스와 알가리에서 두 형제 찾기"
+        return "포트스미스(B-3)와 알가리(D-4)에서 두 형제 찾기"
     if flags & 0x02:
-        return "더스크의 텔고란에게 양피지 두루마리 전달"
-    return "에를리퀸의 마법사 아가르에게 양피지 두루마리 전달"
+        return "더스크(E-1)의 텔고란에게 양피지 두루마리 전달"
+    return "에를리퀸(B-1)의 마법사 아가르에게 양피지 두루마리 전달"
 
 
 def prisoner_log(flags, xp=0):
@@ -485,23 +485,23 @@ def build_quest_sections(member, snap=None, party_items=frozenset(), show_all=Fa
     # 1. ★ 메인 퀘스트
     main_items = []
     if flags == 0 and astral == 0:
-        main_items.append(_qitem("1부 · 전령과 개 석상", "ready", "시작 가능", "소피갈 던전에서 전령 의뢰 수락"))
+        main_items.append(_qitem("1부 · 전령과 개 석상", "ready", "시작 가능", "소피갈 던전(C-2)에서 전령 의뢰 수락"))
     elif not (flags & 0x80) and astral == 0:
         main_items.append(_qitem("1부 · 전령과 개 석상", "active", "진행", courier_objective(flags, 0, 0, party_items)))
     else:
-        main_items.append(_qitem("1부 · 전령과 개 석상", "done", "완료", "전사의 요새 개 석상 비밀 해금"))
+        main_items.append(_qitem("1부 · 전령과 개 석상", "done", "완료", "전사의 요새(B-2) 개 석상 비밀 해금"))
 
     # 2부: 가짜 알라마르(셸템) 폭로 (astral & 0x40 == EnteredSheltem)
     sheltem_done = bool(astral & (0x40 | 0x80))
     if (flags & 0x80) or astral != 0 or 254 in party_items or show_all:
         if sheltem_done:
-            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "done", "완료", "알라마르 성에서 가짜 왕(셸템)의 정체 폭로 완료"))
+            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "done", "완료", "알라마르 성(E-3)에서 가짜 왕(셸템)의 정체 폭로 완료"))
         elif 254 in party_items:
-            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "ready", "보고", "고로스의 눈 확보 · 알라마르 성에서 가짜 왕 대면"))
+            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "ready", "보고", "고로스의 눈 확보 · 알라마르 성(E-3)에서 가짜 왕 대면"))
         elif (flags & 0x80) or astral != 0:
-            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "active", "진행", "둠 성에서 진짜 알라마르 왕 구출(고로스의 눈) → 알라마르 성"))
+            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "active", "진행", "둠 성(A-1)에서 진짜 알라마르 왕 구출(고로스의 눈) → 알라마르 성(E-3)"))
         else:
-            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "idle", "미시작", "둠 성에서 고로스의 눈 획득 → 알라마르 성 가짜 왕 폭로"))
+            main_items.append(_qitem("2부 · 가짜 알라마르(셸템) 폭로", "idle", "미시작", "둠 성(A-1)에서 고로스의 눈 획득 → 알라마르 성(E-3) 가짜 왕 폭로"))
 
     # 3부: 아스트랄 플레인과 내부 성소 (astral & 0x1F == 프로젝터 5곳, astral & 0x80 == FinishedGame)
     if (flags & 0x80) or astral != 0 or sign != 0 or 253 in party_items or show_all:
@@ -613,7 +613,7 @@ def build_quest_sections(member, snap=None, party_items=frozenset(), show_all=Fa
         else:
             side_items.append(_qitem("남쪽 성직자 · 능력치 +4", "active", "진행", "자격 시험 진행 중 · 세 음색을 듣고 징 울린 뒤 보고"))
     elif show_all:
-        side_items.append(_qitem("남쪽 성직자 · 능력치 +4", "idle", "미시작", "드라가둔 성 4층 세 음색·징 → 능력치 +4 해금"))
+        side_items.append(_qitem("남쪽 성직자 · 능력치 +4", "idle", "미시작", "드라가둔 성 4층(E-1) 세 음색·징 → 능력치 +4 해금"))
 
     b_flags = member["beast_flags"]
     if (b_flags & 0x0F) == 0x0F:
@@ -1187,14 +1187,19 @@ MM1_ICON_LABELS = {
     "cave_entrance": "동굴·던전 입구",
     "portal": "포탈/이동",
     "statue": "석상",
-    "fountain": "샘/우물",
-    "chest": "보물상자",
+    "fountain": "샘/일시 강화",
+    "chest": "보물",
     "trap": "함정/피해",
     "debuff": "디버프/상태이상",
     "spinner": "회전함정",
     "encounter": "고정 적 조우",
     "sign": "표지판",
-    "npc": "NPC/이벤트",
+    "stat": "능력치 상승",
+    "learn": "주문·기술",
+    "quest": "인물·의뢰",
+    "device": "장치·암호",
+    "minor": "주변 묘사",
+    "npc": "기타 이벤트",
 }
 
 

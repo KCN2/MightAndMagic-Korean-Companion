@@ -2,6 +2,7 @@
 mm2_extractor.py - VGA Mode 13h (MCGA 320x200x8bpp) & EGA Mode 0Dh 40x25 Screen Extractor for MM2.
 """
 
+import heapq
 import itertools
 import json
 import os
@@ -9,7 +10,7 @@ import re
 import time
 
 from mm_build_flags import RELEASE
-from mm_dict import DictionaryManager, resource_path, text_hash
+from mm_dict import DictionaryManager, compact_hash, resource_path, text_hash
 from mm1_extractor import (
     CGA_PALETTE,
     COMBAT_FAVORABLE_FG,
@@ -47,7 +48,7 @@ _MM2_SPLIT_ROSTER_CLS_RE = re.compile(
     r"^([A-X]-\s+.+?)(\s+)([KPACSRNB]/\d{1,3}|Kni|Pal|Arc|Cle|Sor|Rob|Nin|Bar)$"
 )
 _MM2_SPLIT_PARTY_HP_RE = re.compile(
-    r"^([*+-]?[1-8]\)\s+.+?)(\s+)(/\d{1,4}|Good|Hurt|Siln|Weak|Afrd|Aslp|Held|Mdls|Enca|Pois|Dise|Para|Curs|Dead|Ston|Erad|Uncn|Uncon)$",
+    r"^([*+-]?[1-8]\)\s+.+?)(\s+)(/\d{1,4}|/\+{3}|Good|Hurt|Siln|Weak|Afrd|Aslp|Held|Mdls|Enca|Pois|Dise|Para|Curs|Dead|Ston|Erad|Uncn|Uncon)$",
     re.I,
 )
 _MM2_SPLIT_PROTECT_VAL_RE = re.compile(
@@ -62,6 +63,7 @@ _MM2_BOX_KV_RE = re.compile(
     r"^(Day|Year|Face|Gold|Gems|Food|Cost|HP|SP|AC|SL|Lvl|Age|Exp)=\s*\S+$",
     re.I,
 )
+_MM2_BATTLES_ROW_RE = re.compile(r"^Battles:\s+\d+\s+won\s*/\s*\d+\s+lost\.?$", re.I)
 _MM2_SPLIT_CREATE_STAT_RE = re.compile(
     r"^([A-G]\s*-\s*(?:Might|Intellect|Personality|Endurance|Speed|Accuracy|Luck)\.+?=)(\s+)(\d{1,3})$",
     re.I,
@@ -178,6 +180,9 @@ class MM2ScreenExtractor:
         self._last_inverted = None
         self._last_bg_colors = None
         self._last_on_graphic = None
+        self._last_alt_chars = None
+        self._vp_white = {}  # row -> (decoded text, white pixels of each cell as an int)
+        self._vp_wall_cache = (None, None)
         self.last_encounter_portrait = None
         self.portrait_cache = {}
 
@@ -193,9 +198,27 @@ class MM2ScreenExtractor:
                 for k, v in self._glyphs_bytes.items()
                 if v != " "
             }
+            self._glyph_ints = [(int.from_bytes(k, "big"), self._glyph_popcounts[k], v)
+                                for k, v in self._glyphs_bytes.items() if v not in " {|}~"]
             self._frame_bytes = {bytes.fromhex(k) for k in data.get("frame_glyphs", [])}
+            self._glyph_subsets = {}
+            for gb_big, ch_big in self._glyphs_bytes.items():
+                if not ch_big.isalnum():
+                    continue
+                subs = [
+                    (self._glyph_popcounts.get(gb_big, 0) - self._glyph_popcounts.get(gb_sub, 0), ch_sub)
+                    for gb_sub, ch_sub in self._glyphs_bytes.items()
+                    if ch_sub != ch_big and ch_sub.isalnum()
+                    and 0 < (self._glyph_popcounts.get(gb_big, 0) - self._glyph_popcounts.get(gb_sub, 0)) <= 4
+                    and all((gb_big[y] & gb_sub[y]) == gb_sub[y] for y in range(8))
+                ]
+                if subs:
+                    subs.sort()
+                    self._glyph_subsets[ch_big] = (ch_big, *(c for _, c in subs[:2]))
         else:
             self._glyph_popcounts = {}
+            self._glyph_ints = []
+            self._glyph_subsets = {}
 
     def reset(self):
         self.vga_base = None
@@ -207,6 +230,7 @@ class MM2ScreenExtractor:
         self._vga_no_text_since = None
         self._vga_confirmed = False
         self._last_on_graphic = None
+        self._last_alt_chars = None
 
     def decode_cell_glyph(self, rows8):
         """Return (char_or_sentinel, is_known_text, is_inverted)."""
@@ -238,6 +262,98 @@ class MM2ScreenExtractor:
             return EGA_PALETTE[idx] if idx != 0 else "#FFFFFF"
         return "#FFFFFF"
 
+    def _superset_glyph_candidates(self, mask8, pop, max_diff, min_glyph_pop=10):
+        """Return [(diff, -popcount, ch)] for glyphs strictly contained in mask8."""
+        cands = []
+        for gb, ch_g in self._glyphs_bytes.items():
+            if ch_g in (" ", "{", "|", "}", "~"):
+                continue
+            p_g = self._glyph_popcounts.get(gb, 0)
+            diff = pop - p_g
+            if (p_g >= min_glyph_pop and 0 < diff <= max_diff) or (5 <= p_g < min_glyph_pop and 0 < diff <= 3):
+                if all((mask8[y] & gb[y]) == gb[y] for y in range(8)):
+                    cands.append((diff, -p_g, ch_g))
+        cands.sort()
+        return cands
+
+    def _recover_graphic_row(self, row, r_chars, r_cols, r_bgs, r_inv, r_graphic, r_alts, row_mask, row_pop, fg_hex="#FFFFFF"):
+        """Recover 3D-viewport text cells touching bright background pixels + transparent spaces."""
+        def _is_text(c):
+            return 0 <= c < 40 and r_graphic[c] and r_chars[c] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
+
+        def _apply(c, cands):
+            best_diff = cands[0][0]
+            r_chars[c] = cands[0][2]
+            r_inv[c] = False
+            r_cols[c] = fg_hex
+            if r_bgs is not None:
+                r_bgs[c] = "#000000"
+            r_graphic[c] = True
+            alts = []
+            for d_val, _np, ch_c in cands:
+                if d_val <= best_diff + 4 and ch_c not in alts:
+                    alts.append(ch_c)
+                    if len(alts) >= 3:
+                        break
+            if len(alts) > 1:
+                r_alts[c] = tuple(alts)
+
+        # Seed check: if every letter of a viewport sign touches 1..6 bright pixels, recover tight seeds.
+        if not any(r_graphic) and 1 <= row <= 15:
+            seeds = []
+            for col in range(1, 27):
+                if r_chars[col] == UNKNOWN_CHAR and row_mask[col] is not None:
+                    cands = self._superset_glyph_candidates(row_mask[col], row_pop[col], max_diff=6, min_glyph_pop=12)
+                    if cands and (cands[0][2].isalnum() or cands[0][2] in "-'"):
+                        seeds.append((col, cands))
+            if len(seeds) >= 3 and any(seeds[k + 1][0] - seeds[k][0] <= 2 for k in range(len(seeds) - 1)):
+                for col, cands in seeds:
+                    _apply(col, cands)
+
+        if not any(r_graphic):
+            return
+
+        # Pass 1: iterative outward expansion from recovered graphic text cells (max_diff=8).
+        changed = True
+        while changed:
+            changed = False
+            for col in range(40):
+                if r_chars[col] != UNKNOWN_CHAR or row_mask[col] is None:
+                    continue
+                if any(_is_text(nb) for nb in (col - 2, col - 1, col + 1, col + 2)):
+                    cands = self._superset_glyph_candidates(row_mask[col], row_pop[col], max_diff=8, min_glyph_pop=10)
+                    if cands:
+                        _apply(col, cands)
+                        changed = True
+
+        # Pass 2: interior high-noise gap recovery (flanked on both sides within distance 2, max_diff=16).
+        for col in range(40):
+            if r_chars[col] != UNKNOWN_CHAR or row_mask[col] is None:
+                continue
+            has_left = any(_is_text(col - d) for d in (1, 2))
+            has_right = any(_is_text(col + d) for d in (1, 2))
+            if has_left and has_right:
+                cands = self._superset_glyph_candidates(row_mask[col], row_pop[col], max_diff=16, min_glyph_pop=10)
+                if cands:
+                    _apply(col, cands)
+
+        # Pass 3: transparent inter-word space recovery (e.g. 'Gateway\ufffdTemple' -> 'Gateway Temple').
+        col = 1
+        while col < 39:
+            if r_chars[col] == UNKNOWN_CHAR:
+                c1 = col
+                while c1 + 1 < 39 and r_chars[c1 + 1] == UNKNOWN_CHAR:
+                    c1 += 1
+                if (c1 - col + 1) <= 2 and _is_text(col - 1) and _is_text(c1 + 1):
+                    for cc in range(col, c1 + 1):
+                        r_chars[cc] = " "
+                        if r_bgs is not None:
+                            r_bgs[cc] = "#000000"
+                        r_graphic[cc] = True
+                col = c1 + 1
+            else:
+                col += 1
+
     def decode_mcga(self, buf):
         """Decode 64,000-byte VGA Mode 13h (320x200x8bpp) linear framebuffer -> (grid, colors)."""
         if not buf or len(buf) < 64000:
@@ -247,14 +363,18 @@ class MM2ScreenExtractor:
         bg_colors = []
         inverted_grid = []
         on_graphic_grid = []
+        alt_chars_grid = []
         for row in range(25):
             r_chars = []
             r_cols = []
             r_bgs = []
             r_inv = []
             r_graphic = []
+            r_alts = [None] * 40
             row_mask15 = [None] * 40
             row_pop15 = [0] * 40
+            white = [0] * 40
+            gfx_fg_counts = {}
             base_y = row * 8
             for col in range(40):
                 base_x = col * 8
@@ -358,10 +478,13 @@ class MM2ScreenExtractor:
                             fg_counts = {fg_c: cnt_fg}
                             cell_bg_px = 0
                             is_graphic = True
+                            gfx_fg_counts[fg_c] = gfx_fg_counts.get(fg_c, 0) + 1
+                            if ch in self._glyph_subsets:
+                                r_alts[col] = self._glyph_subsets[ch]
                             break
 
-                # Save px == 15 bitmask for Step D cloud-overlap superset recovery.
-                if ch == UNKNOWN_CHAR and 5 <= counts.get(15, 0) <= 44:
+                # Save px == 15 bitmask for Step D cloud/stone-overlap superset recovery.
+                if counts.get(15, 0):
                     m15 = bytearray(8)
                     for y in range(8):
                         off = (base_y + y) * 320 + base_x
@@ -370,8 +493,10 @@ class MM2ScreenExtractor:
                             if buf[off + x] == 15:
                                 m |= 0x80 >> x
                         m15[y] = m
-                    row_mask15[col] = bytes(m15)
-                    row_pop15[col] = counts[15]
+                    white[col] = int.from_bytes(m15, "big")
+                    if ch == UNKNOWN_CHAR and 5 <= counts[15] <= 54:
+                        row_mask15[col] = bytes(m15)
+                        row_pop15[col] = counts[15]
 
                 dom_fg = max(fg_counts, key=fg_counts.get) if fg_counts else 15
                 r_chars.append(ch)
@@ -380,65 +505,48 @@ class MM2ScreenExtractor:
                 r_bgs.append(_MCGA_BG_PALETTE[cell_bg_px] if 0 <= cell_bg_px < 16 else "#000000")
                 r_graphic.append(is_graphic)
 
-            # Step D: Per-row post-pass when at least one cell was recovered as transparent 3D text.
-            if any(r_graphic):
-                # 1. Cloud-overlap superset recovery (white text touching 1..3 cloud white pixels).
+            # Step D: Row post-pass for transparent 3D text (superset recovery + inter-word spaces).
+            dom_gfx_fg = max(gfx_fg_counts, key=gfx_fg_counts.get) if gfx_fg_counts else 15
+            if dom_gfx_fg != 15:
+                row_mask_fg = [None] * 40
+                row_pop_fg = [0] * 40
                 for col in range(40):
-                    if r_chars[col] != UNKNOWN_CHAR or row_mask15[col] is None:
-                        continue
-                    near_gfx = any(
-                        0 <= nb < 40 and r_graphic[nb] and r_chars[nb] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
-                        for nb in (col - 2, col - 1, col + 1, col + 2)
-                    )
-                    if not near_gfx:
-                        continue
-                    m15 = row_mask15[col]
-                    p15 = row_pop15[col]
-                    best = None
-                    for gb, ch_g in self._glyphs_bytes.items():
-                        if ch_g == " " or ch_g in "{|}":
-                            continue
-                        p_g = self._glyph_popcounts.get(gb, 0)
-                        diff = p15 - p_g
-                        if p_g >= 5 and 0 < diff <= 3:
-                            if all((m15[y] & gb[y]) == gb[y] for y in range(8)):
-                                cand = (diff, -p_g, ch_g)
-                                if best is None or cand < best:
-                                    best = cand
-                    if best is not None:
-                        r_chars[col] = best[2]
-                        r_inv[col] = False
-                        r_cols[col] = "#FFFFFF"
-                        r_bgs[col] = "#000000"
-                        r_graphic[col] = True
-
-                # 2. Transparent inter-word space recovery (e.g. 'Gateway\ufffdTemple' -> 'Gateway Temple').
-                col = 1
-                while col < 39:
                     if r_chars[col] == UNKNOWN_CHAR:
-                        c1 = col
-                        while c1 + 1 < 39 and r_chars[c1 + 1] == UNKNOWN_CHAR:
-                            c1 += 1
-                        if (c1 - col + 1) <= 2:
-                            left_ok = r_graphic[col - 1] and r_chars[col - 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
-                            right_ok = r_graphic[c1 + 1] and r_chars[c1 + 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
-                            if left_ok and right_ok:
-                                for cc in range(col, c1 + 1):
-                                    r_chars[cc] = " "
-                                    r_bgs[cc] = "#000000"
-                                    r_graphic[cc] = True
-                        col = c1 + 1
-                    else:
-                        col += 1
+                        bx = col * 8
+                        mfg = bytearray(8)
+                        cnt_f = 0
+                        for y in range(8):
+                            off = (base_y + y) * 320 + bx
+                            m = 0
+                            for x in range(8):
+                                if buf[off + x] == dom_gfx_fg:
+                                    m |= 0x80 >> x
+                                    cnt_f += 1
+                            mfg[y] = m
+                        if 5 <= cnt_f <= 54:
+                            row_mask_fg[col] = bytes(mfg)
+                            row_pop_fg[col] = cnt_f
+                self._recover_graphic_row(
+                    row, r_chars, r_cols, r_bgs, r_inv, r_graphic, r_alts,
+                    row_mask_fg, row_pop_fg, fg_hex=self._mcga_color_hex(dom_gfx_fg),
+                )
+            else:
+                self._recover_graphic_row(
+                    row, r_chars, r_cols, r_bgs, r_inv, r_graphic, r_alts,
+                    row_mask15, row_pop15, fg_hex="#FFFFFF",
+                )
 
             grid.append("".join(r_chars))
+            self._vp_white[row] = (grid[-1].replace("{", FRAME_CHAR).replace("|", FRAME_CHAR), white)
             colors.append(r_cols)
             bg_colors.append(r_bgs)
             inverted_grid.append(r_inv)
             on_graphic_grid.append(r_graphic)
+            alt_chars_grid.append(r_alts)
         self._last_inverted = inverted_grid
         self._last_bg_colors = bg_colors
         self._last_on_graphic = on_graphic_grid
+        self._last_alt_chars = alt_chars_grid
         return grid, colors
 
     def _decode_ega_cells(self, get_planes_fn):
@@ -446,11 +554,16 @@ class MM2ScreenExtractor:
         colors = []
         inverted_grid = []
         on_graphic_grid = []
+        alt_chars_grid = []
         for row in range(25):
             r_chars = []
             r_cols = []
             r_inv = []
             r_graphic = []
+            r_alts = [None] * 40
+            row_mask15 = [None] * 40
+            row_pop15 = [0] * 40
+            white = [0] * 40
             base_y = row * 8
             for col in range(40):
                 mask = bytearray(8)
@@ -483,6 +596,13 @@ class MM2ScreenExtractor:
                         _known = True
                         is_inv = False
                         is_graphic = True
+                if not same_planes:
+                    white[col] = int.from_bytes(mask15, "big")
+                if ch == UNKNOWN_CHAR and not same_planes:
+                    p15 = sum(bin(b).count("1") for b in mask15)
+                    if 5 <= p15 <= 54:
+                        row_mask15[col] = bytes(mask15)
+                        row_pop15[col] = p15
                 r_chars.append(ch)
                 r_inv.append(is_inv)
                 r_graphic.append(is_graphic)
@@ -501,29 +621,19 @@ class MM2ScreenExtractor:
                                     color_counts[c] += 1
                     dom = max(range(1, 16), key=lambda c: color_counts[c]) if any(color_counts[1:]) else 15
                     r_cols.append(EGA_PALETTE[dom])
-            if any(r_graphic):
-                col = 1
-                while col < 39:
-                    if r_chars[col] == UNKNOWN_CHAR:
-                        c1 = col
-                        while c1 + 1 < 39 and r_chars[c1 + 1] == UNKNOWN_CHAR:
-                            c1 += 1
-                        if (c1 - col + 1) <= 2:
-                            left_ok = r_graphic[col - 1] and r_chars[col - 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
-                            right_ok = r_graphic[c1 + 1] and r_chars[c1 + 1] not in (" ", UNKNOWN_CHAR, FRAME_CHAR)
-                            if left_ok and right_ok:
-                                for cc in range(col, c1 + 1):
-                                    r_chars[cc] = " "
-                                    r_graphic[cc] = True
-                        col = c1 + 1
-                    else:
-                        col += 1
+            self._recover_graphic_row(
+                row, r_chars, r_cols, None, r_inv, r_graphic, r_alts,
+                row_mask15, row_pop15, fg_hex="#FFFFFF",
+            )
             grid.append("".join(r_chars))
+            self._vp_white[row] = (grid[-1].replace("{", FRAME_CHAR).replace("|", FRAME_CHAR), white)
             colors.append(r_cols)
             inverted_grid.append(r_inv)
             on_graphic_grid.append(r_graphic)
+            alt_chars_grid.append(r_alts)
         self._last_inverted = inverted_grid
         self._last_on_graphic = on_graphic_grid
+        self._last_alt_chars = alt_chars_grid
         return grid, colors
 
     def decode_ega_interleaved(self, buf):
@@ -774,7 +884,11 @@ class MM2ScreenExtractor:
             stripped = seg.strip()
             # Keep narrow single-value status boxes like '│Day=  1 │' intact as one span so
             # 'Day=' and '1' stay together and center cleanly like 'Year= 900' and 'Face= N'.
-            if stripped and (seg_end - seg_start) <= 12 and _MM2_BOX_KV_RE.match(stripped):
+            # Also keep 'Battles: 385 won / 60 lost.' intact across its wide blank-padding spaces.
+            if stripped and (
+                ((seg_end - seg_start) <= 12 and _MM2_BOX_KV_RE.match(stripped))
+                or _MM2_BATTLES_ROW_RE.match(stripped)
+            ):
                 l_pad = len(seg) - len(seg.lstrip())
                 start = seg_start + l_pad
                 end = start + len(stripped)
@@ -805,6 +919,20 @@ class MM2ScreenExtractor:
                         break
                     elif space_run and row_str[col].isalpha() and _MM2_FIELD_RE.fullmatch(row_str, start, col - 1):
                         break  # a three-digit value reaches the next column: "Mgt=100 SP=28"
+                    elif (
+                        space_run == 1
+                        and col >= 18
+                        and re.match(r"[*+-]?[2468]\)\s", row_str[col:seg_end])
+                        and re.search(r"/(?:\d{1,4}|\+{3})$", row_str[start : col - 1])
+                    ):
+                        break  # 3-digit HP ('/107') or '/+++' leaves only 1 space before the right-column party slot
+                    elif (
+                        space_run == 1
+                        and col >= 18
+                        and re.match(r"[M-X]-(?:\s|$)", row_str[col:seg_end])
+                        and re.search(r"[KPACSRNB]/\d{2,3}$", row_str[start : col - 1])
+                    ):
+                        break  # level 100+ ('K/100') leaves only 1 space before the right-column roster slot
                     else:
                         space_run = 0
                     col += 1
@@ -813,7 +941,7 @@ class MM2ScreenExtractor:
                     end -= 1
                 text = row_str[start:end]
                 # The game pads an item name to 12 columns before its bonus: "3) Mace        +2".
-                item = re.sub(r"^.* found |^[A-Z1-8]\) ?", "", text).upper()
+                item = re.sub(r"^.* found |^(?:[A-Z1-8]\) ?|Identify - )", "", text).upper()
                 bonus = re.match(r" {2,}(\+\d+)(?=[ -]|$)", row_str[end:seg_end])
                 price = re.match(r"(.+\+\d+) ?-\d+K?$", item)  # "2K" is 2000
                 if bonus and self.dict._item_ko(item):
@@ -1280,6 +1408,70 @@ class MM2ScreenExtractor:
 
         return qr_dirs, reserved
 
+    def _wall_row_readings(self, row, keep=1000):
+        """Likely readings of one centred viewport row, as sentence-line hashes.
+
+        A letter fits where all its pixels are white. A reading costs the white pixels its letters leave
+        unexplained, plus a little per letter. Decoded characters are not used: brick edges can spell some.
+        """
+        cells = []
+        for white in self._vp_white[row][1][1:27]:
+            pop = bin(white).count("1")
+            fits = sorted((pop - n + (4 if g.isalnum() else 10) * (n < pop), g)
+                          for gb, n, g in self._glyph_ints if gb & white == gb)
+            cells.append([(pop, " ")] + fits[:9])
+        blank = [opts[0][0] for opts in cells]
+        low = [min(opts)[0] for opts in cells]
+        edge = [opts[1][0] if len(opts) > 1 else 999 for opts in cells]  # a line starts and ends with a letter
+        best = {}
+        # Hints are centred on column 14; shop and place names (2PLAY.OVL 0x1300) round odd lengths the other way.
+        def cost(span):
+            lo, hi = span
+            return sum(blank[:lo]) + edge[lo] + sum(low[lo + 1:hi - 1]) + edge[hi - 1] + sum(blank[hi:])
+
+        spans = {(13 - w // 2 - d, 13 - w // 2 - d + w) for w in range(2, 27) for d in (0, w % 2) if w // 2 + d <= 13}
+        # The true span is nearly always among the three cheapest, so search those deeply instead of all of them.
+        spans = heapq.nsmallest(4, spans, key=lambda s: (cost(s), s))
+        if sum(blank) - cost(spans[0]) < 40:
+            return best  # letters explain little of the white here: bare wall (0-11 on most rows, text 60+)
+        for lo, hi in spans:
+            beam = [(sum(blank[:lo]) + sum(blank[hi:]), "")]
+            for i in range(lo, hi):
+                opts = [o for o in cells[i] if o[1] != " "] if i in (lo, hi - 1) else cells[i]
+                beam = heapq.nsmallest(keep, (
+                    (a + b + (0 if ch == " " or ch.isalnum() or i == lo or s[-1] != " " else 6), s + ch)
+                    for a, s in beam for b, ch in opts))
+            for _cost, text in beam:
+                best.setdefault(compact_hash(text), sum(ch.isalnum() for ch in text))
+        return best
+
+    def _lookup_wall_text(self, grid):
+        """(first row, last row, Korean) for wall text whose letters run into the white brick edges.
+
+        The dictionary only holds hashes, so each row's likely readings are compared with the known sign lines.
+        Two thirds of a sign's lines settle it; a tie between two signs settles nothing.
+        """
+        rows = [r for r in range(1, 16) if r in self._vp_white and self._vp_white[r][0] == grid[r]]
+        key = tuple((r, tuple(self._vp_white[r][1][1:27])) for r in rows)
+        if key == self._vp_wall_cache[0]:
+            return self._vp_wall_cache[1]
+        read = {r: hashes for r in rows for hashes in (self._wall_row_readings(r),) if hashes}
+        scores = {}
+        for sign, lines in self.dict.hashed_walls.items() if read else ():
+            for top in range(min(read) - 1, max(read) + 1):
+                hits = [read[top + i][h] for i, h in enumerate(lines) if h in read.get(top + i, ())]
+                if 3 * len(hits) >= 2 * len(lines) and sum(hits) >= 6:
+                    ko = self.dict.hashed_compact.get(sign)
+                    if ko:
+                        scores[(top, top + len(lines) - 1, ko)] = (sum(hits), len(hits) / len(lines))
+        found = None
+        if scores:
+            top_score = max(scores.values())
+            winners = [k for k, v in scores.items() if v == top_score]
+            found = winners[0] if len(winners) == 1 else None
+        self._vp_wall_cache = (key, found)
+        return found
+
     def _extract_viewport_overlays(self, grid, colors, on_graphic_grid, cipher_reserved, popup=None):
         """Extract & translate single/multi-line signs and speeches inside the 3D viewport (cols 1..26, rows 1..15)
         independently of the right-hand OPTIONS sidebar (cols 28..38).
@@ -1305,11 +1497,16 @@ class MM2ScreenExtractor:
             is_gfx = bool(on_graphic_grid and any(on_graphic_grid[r][c] for c in range(c_min, c_max))) or (UNKNOWN_CHAR in vp)
             vp_rows.append({"row": r, "c_min": c_min, "c_max": c_max, "clean": clean, "is_gfx": is_gfx})
 
-        if not vp_rows:
-            return [], grid
-
         new_grid = list(grid)
         vp_directives = []
+        alt_grid = getattr(self, "_last_alt_chars", None)
+
+        def _lookup_vp(txt, single_row):
+            res = self.dict.lookup_sentence(txt) or self.dict.lookup_compound_sentence(txt)
+            if res is None and single_row:
+                res = self.dict.lookup(txt, combat=False) or self._translate_span(txt, combat=False)
+            return res
+
         i = 0
         while i < len(vp_rows):
             matched = False
@@ -1319,9 +1516,42 @@ class MM2ScreenExtractor:
                 if count > 1 and any(not (1 <= grp[k]["row"] - grp[k - 1]["row"] <= 2) for k in range(1, count)):
                     continue
                 src = " ".join(g["clean"] for g in grp)
-                ko = self.dict.lookup_sentence(src) or self.dict.lookup_compound_sentence(src)
-                if ko is None and count == 1:
-                    ko = self.dict.lookup(src, combat=False) or self._translate_span(src, combat=False)
+                ko = _lookup_vp(src, count == 1)
+                if ko is None and alt_grid:
+                    amb = []
+                    for g in grp:
+                        rr = g["row"]
+                        if rr < len(alt_grid):
+                            for cc in range(g["c_min"], min(len(alt_grid[rr]), g["c_max"])):
+                                alts = alt_grid[rr][cc]
+                                if alts and len(alts) > 1:
+                                    amb.append((rr, cc, alts))
+                                    if len(amb) >= 4:
+                                        break
+                        if len(amb) >= 4:
+                            break
+                    if amb:
+                        total = 1
+                        for _, _, alts in amb:
+                            total *= len(alts)
+                        if total <= 32:
+                            for combo in itertools.product(*(a[2] for a in amb)):
+                                subs = {(rr, cc): ch for (rr, cc, _), ch in zip(amb, combo)}
+                                cand_parts = []
+                                for g in grp:
+                                    rr = g["row"]
+                                    end_c = ends.get(rr, 27)
+                                    row_chars = list(grid[rr][1:end_c])
+                                    for (sr, sc), ch_sub in subs.items():
+                                        if sr == rr and 1 <= sc < end_c:
+                                            row_chars[sc - 1] = ch_sub
+                                    cand_parts.append(" ".join("".join(row_chars).replace(UNKNOWN_CHAR, " ").replace(FRAME_CHAR, " ").split()))
+                                cand = " ".join(cand_parts)
+                                if cand != src:
+                                    ko = _lookup_vp(cand, count == 1)
+                                    if ko is not None:
+                                        src = cand
+                                        break
                 if ko is not None:
                     r_start = grp[0]["row"]
                     r_end = grp[-1]["row"]
@@ -1351,6 +1581,20 @@ class MM2ScreenExtractor:
                     break
             if not matched:
                 i += 1
+        done = sum(d["rows"] for d in vp_directives)
+        if (done < len(vp_rows) or not vp_rows) and not popup and any(UNKNOWN_CHAR in grid[r][1:27] for r in range(1, 16)):
+            wall = self._lookup_wall_text(grid)
+            if wall and wall[1] - wall[0] + 1 > done:
+                r_start, r_end, ko = wall
+                vp_directives, new_grid = [], list(grid)
+                vp_directives.append({
+                    "row": r_start, "col": 1, "span_cols": 26, "rows": r_end - r_start + 1, "text": ko,
+                    "fg": "#FFFFFF", "bg": "#0B0F19", "align": "center", "center_col": 14.0, "box_l": 1, "box_r": 27,
+                    "src": " ".join(grid[r][1:27].replace(UNKNOWN_CHAR, " ").strip() for r in range(r_start, r_end + 1)),
+                    "translated": True, "on_graphic": True,
+                })
+                for rr in range(r_start, r_end + 1):
+                    new_grid[rr] = new_grid[rr][:1] + " " * 26 + new_grid[rr][27:]
         return vp_directives, new_grid
 
     @staticmethod
@@ -1550,6 +1794,111 @@ class MM2ScreenExtractor:
             return directives
         return run(grid)
 
+    def _match_side_paragraphs(self, grid, colors, bg_grid, skip_rows):
+        """Join multi-line prose sitting beside a left-side graphic/frame box (e.g. MM2 ending screen)."""
+        num_rows = min(25, len(grid))
+        rows_info = []
+        for r in range(num_rows):
+            if r in skip_rows:
+                continue
+            line = grid[r]
+            rbg = bg_grid[r] if bg_grid and r < len(bg_grid) else None
+            n = len(line)
+
+            def _is_barrier(col):
+                ch = line[col]
+                if ch in (FRAME_CHAR, UNKNOWN_CHAR):
+                    return True
+                if ch == " " and rbg and col < len(rbg) and rbg[col] not in ("#000000", "#0000AA"):
+                    return True
+                return False
+
+            box_r = n
+            while box_r > 0 and _is_barrier(box_r - 1):
+                box_r -= 1
+            seg_l = box_r
+            while seg_l > 0 and not _is_barrier(seg_l - 1):
+                seg_l -= 1
+            if seg_l < 8:
+                continue
+            seg = line[seg_l:box_r]
+            txt = seg.strip()
+            if not txt:
+                continue
+            c_min = seg_l + (len(seg) - len(seg.lstrip()))
+            c_max = seg_l + len(seg.rstrip())
+            has_left_unk = UNKNOWN_CHAR in line[:seg_l]
+            rows_info.append({
+                "r": r,
+                "seg_l": seg_l,
+                "box_r": box_r,
+                "c_min": c_min,
+                "c_max": c_max,
+                "txt": txt,
+                "has_left_unk": has_left_unk,
+            })
+
+        directives = []
+        new_grid = list(grid)
+        consumed = set()
+        i = 0
+        while i < len(rows_info):
+            if i in consumed:
+                i += 1
+                continue
+            chain = [rows_info[i]]
+            j = i + 1
+            while j < len(rows_info) and len(chain) < 14:
+                prev = chain[-1]
+                cur = rows_info[j]
+                if (
+                    cur["r"] != prev["r"] + 1
+                    or abs(cur["seg_l"] - chain[0]["seg_l"]) > 2
+                    or cur["box_r"] != chain[0]["box_r"]
+                ):
+                    break
+                chain.append(cur)
+                j += 1
+
+            matched = False
+            for count in range(len(chain), 1, -1):
+                grp = chain[:count]
+                if not any(g["has_left_unk"] for g in grp):
+                    continue
+                src = " ".join(g["txt"] for g in grp)
+                ko = self.dict.lookup_sentence(src)
+                if ko is not None:
+                    r0 = grp[0]["r"]
+                    r_end = grp[-1]["r"]
+                    min_c = min(g["c_min"] for g in grp)
+                    max_end = max(g["c_max"] for g in grp)
+                    first_c = grp[0]["c_min"]
+                    fg = colors[r0][first_c] if colors and r0 < len(colors) and first_c < len(colors[r0]) else "#FFFFFF"
+                    bg = bg_grid[r0][first_c] if bg_grid and r0 < len(bg_grid) and first_c < len(bg_grid[r0]) else "#000000"
+                    directives.append({
+                        "row": r0,
+                        "col": min_c,
+                        "span_cols": max_end - min_c,
+                        "rows": r_end - r0 + 1,
+                        "text": ko,
+                        "fg": fg,
+                        "bg": bg,
+                        "align": "left",
+                        "src": src,
+                        "translated": True,
+                    })
+                    for g in grp:
+                        rr = g["r"]
+                        new_grid[rr] = new_grid[rr][:min_c] + " " * (max_end - min_c) + new_grid[rr][max_end:]
+                    for k in range(i, i + count):
+                        consumed.add(k)
+                    i += count
+                    matched = True
+                    break
+            if not matched:
+                i += 1
+        return directives, new_grid
+
     def _extract_directives(self, grid, colors, ctx, incap_slots, incap_names):
         if not grid:
             return []
@@ -1640,6 +1989,10 @@ class MM2ScreenExtractor:
         if vp_directives:
             directives.extend(vp_directives)
         reserved.update(cipher_reserved)
+        if not is_combat:
+            side_directives, grid = self._match_side_paragraphs(grid, colors, bg_grid, reserved)
+            if side_directives:
+                directives.extend(side_directives)
         if not ctx and any(
             row.replace(FRAME_CHAR, " ").strip().upper().startswith(("SPELL BOOK", "CAST SPELL LEVEL:"))
             for row in grid

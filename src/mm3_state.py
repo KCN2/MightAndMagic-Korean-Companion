@@ -491,11 +491,11 @@ def build_mm3_quest_sections(member, snap=None, party_items=frozenset(), show_al
         _entry("성향의 챔피언 & 궁극의 모험가", _aw(23) > 0, _aw(10) > 0,
                "궁극의 모험가 칭호 획득 (엔딩 조건)",
                "성향의 챔피언 달성",
-               "주 컨트롤 섹터 진입 및 테라 섬의 비밀 해명"),
+               "메인 제어 구역(C-2) 진입 및 테라 섬의 비밀 해명"),
         _entry("분수마을 구원 & 힘의 축복", _aw(5) > 0 and _aw(6) > 0, _aw(5) > 0 or _aw(6) > 0,
-               "분수마을 해방 및 힘의 축복 수여",
-               "분수마을 구원 또는 힘의 축복 일부 달성",
-               "A-1 분수마을 동굴 및 힘의 신전"),
+               "분수마을(A-1) 해방 및 힘의 축복 수여",
+               "분수마을(A-1) 구원 또는 힘의 축복 일부 달성",
+               "분수마을 동굴(A-1) 및 힘의 신전"),
     ]
     for item in main_items:
         if item["status"] == "idle":
@@ -509,9 +509,9 @@ def build_mm3_quest_sections(member, snap=None, party_items=frozenset(), show_al
          f"선/악/중립 유물 회수 ({art_cnt}점)", f"회수한 유물: 선 {_aw(11)} · 악 {_aw(12)} · 중립 {_aw(13)}",
          "각 성주에게 고대 유물 반환"),
         ("그레이윈드 · 블랙윈드 해방", _aw(16) > 0 and _aw(17) > 0, _aw(16) > 0 or _aw(17) > 0,
-         "두 성주 모두 해방", "일부 성주 해방 완료", "C-4 그레이윈드 성 · D-4 블랙윈드 성"),
+         "두 성주 모두 해방", "일부 성주 해방 완료", "그레이윈드 성(C-4) · 블랙윈드 성(D-4)"),
         ("트루베리 공주 구출", _aw(20) > 0, False,
-         "트루베리 공주 구출 완료", "", "공포의 요새/지옥 미궁 관련 구출"),
+         "트루베리 공주 구출 완료", "", "공포의 요새(B-2)/지옥의 미궁(F-3) 관련 구출"),
     ]
     royal_items = [e for args in royal_specs for e in [_entry(*args)] if show_all or e["status"] != "idle"]
     if royal_items:
